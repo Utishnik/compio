@@ -3,14 +3,6 @@ name: Check Android
 on:
   merge_group:
     types: [checks_requested]
-  push:
-    branches:
-      - master
-    paths:
-      - '**/*.rs'
-      - '**/Cargo.toml'
-      - 'rust-toolchain.toml'
-      - '.github/workflows/ci_check_android.yml'
   pull_request:
     branches:
       - master
@@ -45,4 +37,4 @@ jobs:
         shell: bash
         run: |
           source <(cargo ndk-env --target ${{ matrix.target }})
-          cargo clippy --target ${{ matrix.target }} --features all,nightly,sync,ring,native-tls-vendored,compat-all --all-targets -- -Dwarnings
+          cargo clippy --target ${{ matrix.target }} --features all,nightly,sync,native-tls-vendored,compat-all --all-targets -- -Dwarnings

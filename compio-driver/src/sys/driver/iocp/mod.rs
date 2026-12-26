@@ -6,12 +6,11 @@ use std::{
     time::Duration,
 };
 
-use kanal::{Receiver, Sender};
 use windows_sys::Win32::{Foundation::ERROR_OPERATION_ABORTED, System::IO::OVERLAPPED};
 
 use super::CancelOnDrop;
 use crate::{
-    AsyncifyPool, DriverType, Entry, ErasedKey, ProactorBuilder,
+    AsyncifyPool, CompletionQueue, DriverType, Entry, ErasedKey, ProactorBuilder,
     control::Carrier,
     key::BorrowedKey,
     sys::{driver::AwakeFlag, extra::IocpExtra, prelude::*},
@@ -42,9 +41,7 @@ pub(crate) struct Driver {
     /// The operations the I/O manager is currently executing.
     in_flight: HashSet<*mut Overlapped>,
     drop_timeout: Duration,
-    pool: AsyncifyPool,
-    completed_tx: Sender<Entry>,
-    completed_rx: Receiver<Entry>,
+    pool: AsyncifyPool<CompletionQueue>,
     _local_marker: PhantomData<ErasedKey>,
 }
 
@@ -56,22 +53,24 @@ impl Driver {
         let driver = port.as_raw_handle() as _;
         let overlapped = Overlapped::new(driver);
         let notify = Arc::new(Notify::new(port, overlapped));
-        let (completed_tx, completed_rx) = kanal::unbounded();
+        let pool = AsyncifyPool::for_driver(builder, Waker::from(notify.clone()));
 
         Ok(Self {
             notify,
-            completed_tx,
-            completed_rx,
+            pool,
             waits: HashMap::default(),
             in_flight: HashSet::default(),
             drop_timeout: builder.drop_timeout,
-            pool: builder.create_or_get_thread_pool(),
             _local_marker: PhantomData,
         })
     }
 
     pub fn driver_type(&self) -> DriverType {
         DriverType::IOCP
+    }
+
+    pub fn blocking_pool(&self) -> &AsyncifyPool<CompletionQueue> {
+        &self.pool
     }
 
     fn port(&self) -> &cp::Port {
@@ -124,7 +123,7 @@ impl Driver {
             },
             OpType::Blocking => {
                 drop(op);
-                self.push_blocking(key);
+                self.pool.submit(key, |op| op.operate_blocking());
                 Poll::Pending
             }
             OpType::Event(e) => {
@@ -133,27 +132,6 @@ impl Driver {
                     .insert(key.as_raw(), wait::Wait::new(self.notify.clone(), e, key)?);
                 Poll::Pending
             }
-        }
-    }
-
-    fn push_blocking(&mut self, key: ErasedKey) {
-        let notify = self.notify.clone();
-        let tx = self.completed_tx.clone();
-
-        // SAFETY: we're submitting into the driver, so it's safe to freeze
-        // here.
-        let mut key = unsafe { key.freeze() };
-
-        let mut closure = move || {
-            let res = key.as_mut().operate_blocking();
-            let entry = Entry::new(key.into_inner(), res);
-            _ = tx.send(entry);
-            notify.wake();
-        };
-
-        while let Err(e) = self.pool.dispatch(closure) {
-            closure = e.0;
-            std::thread::yield_now();
         }
     }
 
@@ -204,16 +182,7 @@ impl Driver {
 
         let notify = &self.notify.overlapped as *const Overlapped;
 
-        let mut has_entry = false;
-        while let Ok(entry) = self.completed_rx.try_recv()
-            && let Some(some_entry) = entry
-        {
-            some_entry.notify();
-            has_entry = true;
-        }
-        if self.notify.reset() {
-            has_entry = true;
-        }
+        let has_entry = self.pool.poll() | self.notify.reset();
 
         let timeout = if has_entry {
             Some(Duration::ZERO)
@@ -265,22 +234,32 @@ impl Driver {
     fn drain_for_drop(&mut self, timeout: Duration) -> io::Result<()> {
         let notify = &self.notify.overlapped as *const Overlapped;
 
-        let entries = self.notify.port.poll(Some(timeout))?;
-
-        for entry in entries {
-            let optr = entry.overlapped;
-            if optr.cast_const() == notify {
-                continue;
+        loop {
+            let entries = self.notify.port.poll(Some(timeout))?;
+            // In per-thread IOCP, a whole batch can be forwarded to other
+            // drivers. Use the upper bound to keep draining for local
+            // completions.
+            if entries.size_hint().1 == Some(0) {
+                return Ok(());
             }
 
-            if self.in_flight.remove(&optr) {
-                drop(unsafe { ErasedKey::from_optr(optr) });
-            } else {
-                trace!("ignore untracked completion while dropping the driver");
+            for entry in entries {
+                let optr = entry.overlapped;
+                if optr.cast_const() == notify {
+                    continue;
+                }
+
+                if self.in_flight.remove(&optr) {
+                    drop(unsafe { ErasedKey::from_optr(optr) });
+                } else {
+                    trace!("ignore untracked completion while dropping the driver");
+                }
+            }
+
+            if !timeout.is_zero() || self.in_flight.is_empty() {
+                return Ok(());
             }
         }
-
-        Ok(())
     }
 }
 
@@ -313,8 +292,7 @@ impl CancelOnDrop for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        let timeout = self.drop_timeout;
-        self.shutdown(timeout);
+        let deadline = self.shutdown(self.drop_timeout);
 
         let mut leaked = 0;
         for (key, w) in std::mem::take(&mut self.waits) {
@@ -327,6 +305,7 @@ impl Drop for Driver {
         if leaked > 0 {
             warn!("leaking {leaked} pending IOCP event wait(s) on driver drop");
         }
+        self.pool.drain_for_drop(deadline);
     }
 }
 

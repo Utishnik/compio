@@ -2,18 +2,13 @@ use std::{
     io,
     num::NonZeroU16,
     ptr::{NonNull, null_mut},
-    slice,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicU16, Ordering},
 };
 
-use io_uring::types::BufRingEntry;
+use io_uring::types::{BufRingEntry, IOU_PBUF_RING_INC};
 use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
-use synchrony::unsync::atomic::AtomicU16;
 
-use crate::{
-    assert_not_impl,
-    buffer_pool::{BufPtr, Slot},
-};
+use crate::{assert_not_impl, buffer_alloc::BufPtr, buffer_pool::Slot};
 
 #[derive(Debug)]
 pub(in crate::sys) struct BufControl {
@@ -46,6 +41,18 @@ impl BufControl {
     ) -> io::Result<Self> {
         debug_assert!(bufs.len().is_power_of_two());
 
+        // The pool hands out every completion from the start of its buffer and
+        // gives the buffer back to the ring once it is dropped, which is only
+        // sound when each completion uses the whole buffer. On a ring that
+        // consumes buffers incrementally, the kernel keeps a buffer reported
+        // with `IORING_CQE_F_BUF_MORE` and keeps writing into it.
+        if flags & IOU_PBUF_RING_INC as u16 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the buffer pool does not support IOU_PBUF_RING_INC",
+            ));
+        }
+
         let driver = driver.as_iour_mut().expect("Should be iour");
 
         let len = NonZeroU16::new(bufs.len() as u16).expect("Empty buffers");
@@ -57,16 +64,20 @@ impl BufControl {
             .expect("mmap failed")
             .cast::<BufRingEntry>();
 
-        let mut this = Self { ptr, len, size };
-
-        unsafe {
+        if let Err(e) = unsafe {
             driver.inner().submitter().register_buf_ring_with_flags(
                 ptr.addr().get() as u64,
                 len.get(),
                 Self::BUF_GROUP,
                 flags,
             )
-        }?;
+        } {
+            // SAFETY: The map was not registered.
+            let _ = unsafe { munmap(ptr.cast().as_ptr(), size) };
+            return Err(e);
+        }
+
+        let mut this = Self { ptr, len, size };
 
         for (id, buf) in bufs.iter().enumerate() {
             let ptr = buf.expect("Cannot initialize with null bufs");
@@ -119,16 +130,11 @@ impl BufControl {
         Ok(())
     }
 
-    fn as_slice_mut(&mut self) -> &mut [BufRingEntry] {
-        // SAFETY: the pointer is valid and content is zero-init guaranteed by
-        // mmap, which is valid memory representation of BufRingEntry
-        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), self.len.get() as _) }
-    }
-
     fn tail(&self) -> &AtomicU16 {
-        // SAFETY: Entries are initialized and aligned, and ptr is page-aligned
-        // guaranteed by anonymous mmap
-        unsafe { &*BufRingEntry::tail(self.ptr.as_ptr()).cast() }
+        // SAFETY: `ptr` is the page-aligned base of the ring, mapped until
+        // `release`, so the tail field is valid and 2-byte aligned. It is only
+        // accessed through this atomic: entry setters never touch `resv`.
+        unsafe { AtomicU16::from_ptr(BufRingEntry::tail(self.ptr.as_ptr()).cast_mut()) }
     }
 
     /// Add a buffer to the ring.
@@ -143,9 +149,13 @@ impl BufControl {
     ///
     /// [`commit`]: Self::commit
     unsafe fn add_buffer(&mut self, buffer_id: u16, ptr: BufPtr, len: u32, offset: u16) {
-        let idx = (self.tail().load(Ordering::Acquire) + offset) % self.len;
+        let idx = self.tail().load(Ordering::Acquire).wrapping_add(offset) % self.len;
 
-        let entry = &mut self.as_slice_mut()[idx as usize];
+        // SAFETY: `idx < self.len`, and this slot is not yet committed to the
+        // kernel. Indexing via raw pointer avoids creating `&mut
+        // [BufRingEntry]` over entries currently owned by the kernel or
+        // aliasing `tail` in slot 0.
+        let entry = unsafe { &mut *self.ptr.as_ptr().add(idx as usize) };
 
         entry.set_addr(ptr.addr().get() as u64);
         entry.set_len(len as _);

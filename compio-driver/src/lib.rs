@@ -46,22 +46,26 @@ pub use sys::{op, *};
 mod cancel;
 pub use cancel::*;
 
+mod buffer_alloc;
+pub use buffer_alloc::{BoxAllocator, BufferAllocator};
+
 mod buffer_pool;
-pub use buffer_pool::{BoxAllocator, BufferAllocator, BufferPool, BufferRef};
+pub use buffer_pool::{BufferPool, BufferRef};
+
+mod fixed_pool;
+pub use fixed_pool::{FixedBuf, FixedBufWaiter, FixedPool, FixedPoolBuilder, FixedRef};
 
 use crate::{
-    buffer_pool::{BufferAlloc, BufferPoolRoot},
-    key::ErasedKey,
-    panic::resume_unwind_io,
-    sys::op::OpCodeFlag,
+    buffer_alloc::BufferAlloc, buffer_pool::BufferPoolState, fixed_pool::FixedPoolState,
+    key::ErasedKey, panic::resume_unwind_io, sys::op::OpCodeFlag,
 };
 
-/// The return type of [`Proactor::push`].
+/// An operation that is pending or has completed immediately.
 #[derive(Debug)]
 pub enum PushEntry<K, R> {
-    /// The operation is pushed to the submission queue.
+    /// The handle to a pending operation.
     Pending(K),
-    /// The operation is ready and returns.
+    /// The result of the operation.
     Ready(R),
 }
 
@@ -101,40 +105,7 @@ impl<K, R> PushEntry<K, R> {
 pub struct Proactor {
     driver: Driver,
     buffer_pool: BufferPoolState,
-}
-
-enum BufferPoolState {
-    Uninit {
-        allocator: BufferAlloc,
-        num_of_bufs: u16,
-        buffer_len: usize,
-        flags: u16,
-    },
-    Init(BufferPoolRoot),
-}
-
-impl BufferPoolState {
-    fn get(&mut self, driver: &mut Driver) -> io::Result<BufferPool> {
-        loop {
-            match self {
-                BufferPoolState::Uninit {
-                    allocator,
-                    num_of_bufs,
-                    buffer_len,
-                    flags,
-                } => {
-                    *self = BufferPoolState::Init(BufferPoolRoot::new(
-                        driver,
-                        *allocator,
-                        *num_of_bufs,
-                        *buffer_len,
-                        *flags,
-                    )?);
-                }
-                BufferPoolState::Init(root) => return Ok(root.get_pool()),
-            }
-        }
-    }
+    fixed_pool: FixedPoolState,
 }
 
 impl Drop for Proactor {
@@ -170,6 +141,10 @@ impl Proactor {
                 buffer_len: builder.buffer_pool_buffer_len,
                 flags: builder.buffer_pool_flag,
             },
+            fixed_pool: match &builder.fixed_pool {
+                Some(pool) => FixedPoolState::Uninit(pool.clone()),
+                None => FixedPoolState::Empty,
+            },
         })
     }
 
@@ -181,6 +156,15 @@ impl Proactor {
     /// The current driver type.
     pub fn driver_type(&self) -> DriverType {
         self.driver.driver_type()
+    }
+
+    /// Run a task on the same workers as the driver's blocking operations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pool's thread limit is zero.
+    pub fn dispatch_blocking<D: Dispatchable>(&self, task: D) -> SpawnHandle<D::Output> {
+        self.driver.blocking_pool().dispatch_with(&Oneshot, task)
     }
 
     /// Attach an fd to the driver.
@@ -257,16 +241,35 @@ impl Proactor {
 
     /// Push an operation into the driver with user-defined [`Extra`], and
     /// return the unique key [`Key`], associated with it.
+    ///
+    /// The operation completes with [`InvalidInput`] if `extra` was created
+    /// for another driver type.
+    ///
+    /// [`InvalidInput`]: io::ErrorKind::InvalidInput
     pub fn push_with_extra<T: sys::OpCode + 'static>(
         &mut self,
         op: T,
         extra: Extra,
     ) -> PushEntry<Key<T>, BufResult<usize, T>> {
-        let key = Key::new(op, extra, self.driver_type());
+        let driver_type = self.driver_type();
+        if extra.driver_type() != driver_type {
+            let err = io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`Extra` was created for another driver type",
+            );
+            return PushEntry::Ready(BufResult(Err(err), op));
+        }
+        if let Some(buf) = op.fixed_buffer()
+            && !self.fixed_pool.owns(buf)
+        {
+            let err = io::Error::new(io::ErrorKind::InvalidInput, "foreign fixed buffer pool");
+            return PushEntry::Ready(BufResult(Err(err), op));
+        }
+        let key = Key::new(op, extra, driver_type);
         match self.driver.push(key.clone().erase()) {
             Poll::Pending => PushEntry::Pending(key),
             Poll::Ready(res) => {
-                key.set_result(res);
+                key.borrow().set_result(res);
                 PushEntry::Ready(key.take_result())
             }
         }
@@ -284,6 +287,10 @@ impl Proactor {
     /// This method resets the internal notified state, so that the waker to the
     /// driver will wake up the driver fd through syscalls after this method is
     /// called.
+    ///
+    /// With [`IOPOLL`](ProactorBuilder::iopoll), this always returns `true`.
+    /// Drive completions with [`poll`](Self::poll) instead of waiting on the
+    /// ring fd.
     pub fn flush(&mut self) -> bool {
         self.driver.flush()
     }
@@ -348,6 +355,19 @@ impl Proactor {
     /// Create a waker to interrupt the inner driver.
     pub fn waker(&self) -> Waker {
         self.driver.waker()
+    }
+
+    /// Enable an io-uring instance created with
+    /// [`r_disabled`](ProactorBuilder::r_disabled) after registering resources.
+    ///
+    /// This can only be done once. Other drivers return
+    /// [`Unsupported`](io::ErrorKind::Unsupported).
+    pub fn enable_rings(&mut self) -> io::Result<()> {
+        #[cfg(io_uring)]
+        if let Some(driver) = self.driver.as_iour_mut() {
+            return driver.enable_rings();
+        }
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// Register file descriptors for fixed-file operations with io_uring.
@@ -460,6 +480,50 @@ impl Proactor {
     pub fn buffer_pool(&mut self) -> io::Result<BufferPool> {
         self.buffer_pool.get(&mut self.driver)
     }
+
+    /// Transfer a fixed pool to this proactor until shutdown. Returns
+    /// [`io::ErrorKind::ResourceBusy`] if a pool was configured on the builder
+    /// or already registered.
+    ///
+    /// io-uring registers the slots with the kernel. Other drivers use ordinary
+    /// I/O. On failure the supplied pool is dropped.
+    pub fn register_pool(&mut self, pool: FixedPool) -> io::Result<()> {
+        if !matches!(self.fixed_pool, FixedPoolState::Empty) {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        self.fixed_pool.init(&mut self.driver, pool)
+    }
+
+    /// Take an empty fixed buffer without waiting.
+    ///
+    /// Returns `Ok(None)` if all slots are in use. Use [`Self::fixed_buf`]
+    /// to register a waker instead. Dropping a buffer returns it to the pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::NotFound`] if no pool was configured or
+    /// registered. The first call initializes a configured pool, retrying on
+    /// subsequent calls if initialization fails.
+    pub fn try_fixed_buf(&mut self) -> io::Result<Option<FixedRef>> {
+        self.fixed_pool.pop(&mut self.driver)
+    }
+
+    /// Take an empty fixed buffer or register `waker` if all slots are in use.
+    ///
+    /// Keep the returned [`FixedBufWaiter`] and call [`FixedBufWaiter::poll`]
+    /// when woken. Returning a buffer wakes one waiter. Dropping the proactor
+    /// wakes all remaining waiters.
+    ///
+    /// When borrowing the proactor through a guard, use
+    /// [`FixedBufWaiter::checkout`] to release it before cloning `waker`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same configuration and initialization errors as
+    /// [`Self::try_fixed_buf`].
+    pub fn fixed_buf(&mut self, waker: &Waker) -> io::Result<PushEntry<FixedBufWaiter, FixedRef>> {
+        FixedBufWaiter::checkout(self, waker)
+    }
 }
 
 impl AsRawFd for Proactor {
@@ -468,40 +532,16 @@ impl AsRawFd for Proactor {
     }
 }
 
-/// An completed entry returned from kernel.
-///
-/// This represents the ownership of [`Key`] passed into the kernel is given
-/// back from it to the driver.
+/// A completed operation returning ownership of its key to the driver.
 #[derive(Debug)]
 pub(crate) struct Entry {
     key: ErasedKey,
     result: io::Result<usize>,
-
-    #[cfg(io_uring)]
-    flags: u32,
-    #[cfg(all(io_uring, feature = "io-uring-cqe32"))]
-    big_cqe: [u64; 2],
 }
-
-unsafe impl Send for Entry {}
-unsafe impl Sync for Entry {}
 
 impl Entry {
     pub(crate) fn new(key: ErasedKey, result: io::Result<usize>) -> Self {
-        #[cfg(not(io_uring))]
-        {
-            Self { key, result }
-        }
-        #[cfg(io_uring)]
-        {
-            Self {
-                key,
-                result,
-                flags: 0,
-                #[cfg(feature = "io-uring-cqe32")]
-                big_cqe: [0; 2],
-            }
-        }
+        Self { key, result }
     }
 
     #[allow(dead_code)]
@@ -514,31 +554,18 @@ impl Entry {
         self.key
     }
 
-    #[cfg(io_uring)]
-    pub fn flags(&self) -> u32 {
-        self.flags
-    }
-
-    #[cfg(io_uring)]
-    pub(crate) fn set_flags(&mut self, flags: u32) {
-        self.flags = flags;
-    }
-
-    #[cfg(all(io_uring, feature = "io-uring-cqe32"))]
-    pub(crate) fn set_big_cqe(&mut self, big_cqe: [u64; 2]) {
-        self.big_cqe = big_cqe;
-    }
-
     pub fn notify(self) {
+        let mut op = self.key.borrow();
+        // Blocking fallbacks have no CQE. Clear any metadata from a reused
+        // Extra.
         #[cfg(io_uring)]
         {
-            let mut op = self.key.borrow();
             let extra = op.extra_mut();
-            extra.set_flags(self.flags());
+            extra.set_flags(0);
             #[cfg(feature = "io-uring-cqe32")]
-            extra.set_big_cqe(self.big_cqe);
+            extra.set_big_cqe([0; 2]);
         }
-        self.key.set_result(self.result);
+        op.set_result(self.result);
     }
 }
 
@@ -562,10 +589,10 @@ impl ThreadPoolBuilder {
         }
     }
 
-    pub fn create_or_reuse(&self) -> AsyncifyPool {
+    fn create_or_reuse<C: Callback>(&self, callback: C) -> AsyncifyPool<C> {
         match self {
-            Self::Create { limit, recv_limit } => AsyncifyPool::new(*limit, *recv_limit),
-            Self::Reuse(pool) => pool.clone(),
+            Self::Create { limit, recv_limit } => AsyncifyPool::new(*limit, *recv_limit, callback),
+            Self::Reuse(pool) => pool.with_callback(callback),
         }
     }
 }
@@ -575,9 +602,16 @@ impl ThreadPoolBuilder {
 pub struct ProactorBuilder {
     capacity: u32,
     pool_builder: ThreadPoolBuilder,
+    iopoll: bool,
+    hybrid_iopoll: bool,
     sqpoll_idle: Option<Duration>,
     sqpoll_cpu: Option<u32>,
     cqsize: Option<u32>,
+    clamp: bool,
+    attach_wq: Option<RawFd>,
+    r_disabled: bool,
+    submit_all: bool,
+    no_sqarray: bool,
     single_issuer: bool,
     coop_taskrun: bool,
     taskrun_flag: bool,
@@ -590,6 +624,7 @@ pub struct ProactorBuilder {
     buffer_pool_flag: u16,
     buffer_pool_buffer_len: usize,
     buffer_pool_allocator: BufferAlloc,
+    fixed_pool: Option<FixedPoolBuilder>,
 }
 
 // SAFETY: `RawFd` is thread safe.
@@ -608,9 +643,16 @@ impl ProactorBuilder {
         Self {
             capacity: 1024,
             pool_builder: ThreadPoolBuilder::new(),
+            iopoll: false,
+            hybrid_iopoll: false,
             sqpoll_idle: None,
             sqpoll_cpu: None,
             cqsize: None,
+            clamp: false,
+            attach_wq: None,
+            r_disabled: false,
+            submit_all: false,
+            no_sqarray: false,
             single_issuer: false,
             coop_taskrun: false,
             taskrun_flag: false,
@@ -623,6 +665,7 @@ impl ProactorBuilder {
             buffer_pool_flag: 0,
             buffer_pool_buffer_len: 8192,
             buffer_pool_allocator: BufferAlloc::new::<BoxAllocator>(),
+            fixed_pool: None,
         }
     }
 
@@ -637,6 +680,13 @@ impl ProactorBuilder {
     /// greater than `capacity`.
     pub fn cqsize(&mut self, cqsize: u32) -> &mut Self {
         self.cqsize = Some(cqsize);
+        self
+    }
+
+    /// Clamp the io-uring submission and completion queue sizes to the
+    /// kernel limits instead of failing to build an oversized ring.
+    pub fn clamp(&mut self, enable: bool) -> &mut Self {
+        self.clamp = enable;
         self
     }
 
@@ -682,7 +732,28 @@ impl ProactorBuilder {
 
     /// Create or reuse the thread pool from the config.
     pub fn create_or_get_thread_pool(&self) -> AsyncifyPool {
-        self.pool_builder.create_or_reuse()
+        self.pool_builder.create_or_reuse(Oneshot)
+    }
+
+    /// Poll the storage device for io-uring completions instead of relying
+    /// on interrupts. This trades CPU time for lower latency.
+    ///
+    /// Use a dedicated ring for direct I/O. Reads and writes require
+    /// `O_DIRECT` and a filesystem and device that support polling. Most
+    /// other opcodes, including socket operations, are not supported.
+    /// Use [`Proactor::poll`] to drive completions, not the ring fd.
+    pub fn iopoll(&mut self, enable: bool) -> &mut Self {
+        self.iopoll = enable;
+        self
+    }
+
+    /// Enable [`IOPOLL`](Self::iopoll) with a short delay before the kernel
+    /// starts polling, based on the expected I/O latency (Linux 6.13+).
+    ///
+    /// This implies `iopoll` even if it was not set separately.
+    pub fn hybrid_iopoll(&mut self, enable: bool) -> &mut Self {
+        self.hybrid_iopoll = enable;
+        self
     }
 
     /// Set `io-uring` sqpoll idle duration,
@@ -715,6 +786,38 @@ impl ProactorBuilder {
         self
     }
 
+    /// Share another io-uring instance's kernel worker pool. Keep `fd` open
+    /// until [`build`](Self::build) returns. This does not share Compio's
+    /// [`AsyncifyPool`].
+    pub fn attach_wq(&mut self, fd: RawFd) -> &mut Self {
+        self.attach_wq = Some(fd);
+        self
+    }
+
+    /// Create the io-uring instance with submissions disabled (Linux 5.10+).
+    ///
+    /// Register resources, then call [`Proactor::enable_rings`] before
+    /// submitting operations or polling. When using a runtime, call
+    /// `Runtime::enable_rings` before `block_on`.
+    pub fn r_disabled(&mut self, enable: bool) -> &mut Self {
+        self.r_disabled = enable;
+        self
+    }
+
+    /// Continue submitting an io-uring batch after a submission error
+    /// (Linux 5.18+). Failed operations still report their errors.
+    pub fn submit_all(&mut self, enable: bool) -> &mut Self {
+        self.submit_all = enable;
+        self
+    }
+
+    /// Let io-uring consume submission entries in order without a separate
+    /// index array (Linux 6.6+).
+    pub fn no_sqarray(&mut self, enable: bool) -> &mut Self {
+        self.no_sqarray = enable;
+        self
+    }
+
     /// Set the `io-uring` single issuer hint.
     ///
     /// # Notes
@@ -743,7 +846,8 @@ impl ProactorBuilder {
     /// Allows io-uring driver to know if any cqe's are available when try to
     /// push an sqe to the submission queue.
     ///
-    /// This should be enabled with [`coop_taskrun`](Self::coop_taskrun)
+    /// Use this with [`coop_taskrun`](Self::coop_taskrun). The driver enables
+    /// it automatically when [`defer_taskrun`](Self::defer_taskrun) is active.
     ///
     /// # Notes
     ///
@@ -759,7 +863,9 @@ impl ProactorBuilder {
     ///
     /// This is only applied when [`single_issuer`](Self::single_issuer) is
     /// enabled. The kernel requires `IORING_SETUP_SINGLE_ISSUER` for
-    /// `IORING_SETUP_DEFER_TASKRUN`.
+    /// `IORING_SETUP_DEFER_TASKRUN`. The driver also enables
+    /// [`taskrun_flag`](Self::taskrun_flag) so nonblocking polls can process
+    /// deferred completions.
     ///
     /// # Notes
     ///
@@ -814,7 +920,7 @@ impl ProactorBuilder {
     /// to be cancelled and released.
     ///
     /// Operations that are still in flight after this timeout are leaked,
-    /// because the kernel may still be reading from or writing to their
+    /// because the kernel or a blocking worker may still be accessing their
     /// buffers. The default is 5 seconds.
     pub fn drop_timeout(&mut self, timeout: Duration) -> &mut Self {
         self.drop_timeout = timeout;
@@ -833,7 +939,10 @@ impl ProactorBuilder {
 
     /// Flag to be used to initialize buffer pool.
     ///
-    /// This is only supported on io-uring driver.
+    /// This is only supported on io-uring driver. `IOU_PBUF_RING_INC` is
+    /// refused when the pool is created: the pool gives a buffer back to the
+    /// ring once its completion is dropped, while on an incrementally consumed
+    /// ring the kernel may still be writing into it.
     ///
     /// Default to be `0`.
     pub fn buffer_pool_flag(&mut self, flag: u16) -> &mut Self {
@@ -867,6 +976,14 @@ impl ProactorBuilder {
     /// [a bug related to FSRM]: https://bugs.launchpad.net/ubuntu/+source/glibc/+bug/2030515
     pub fn buffer_pool_allocator<A: BufferAllocator>(&mut self) -> &mut Self {
         self.buffer_pool_allocator = BufferAlloc::new::<A>();
+        self
+    }
+
+    /// Configure a separate fixed pool for each proactor. Allocation and
+    /// registration wait until the first call to [`Proactor::fixed_buf`] or
+    /// [`Proactor::try_fixed_buf`]. By default no pool is configured.
+    pub fn fixed_pool(&mut self, builder: &FixedPoolBuilder) -> &mut Self {
+        self.fixed_pool = Some(builder.clone());
         self
     }
 

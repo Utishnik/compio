@@ -36,7 +36,9 @@ async fn listener_dispatch() {
             .unwrap();
         handles.push(handle);
     }
-    while handles.next().await.is_some() {}
+    while let Some(result) = handles.next().await {
+        result.expect("dispatched task cancelled");
+    }
     let (_, results) = futures_util::join!(task, dispatcher.join());
     results.unwrap();
 }

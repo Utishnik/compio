@@ -1,0 +1,46 @@
+name: Notify Telegram
+description: Send a message to a Telegram chat.
+inputs:
+  message:
+    description: Message text
+    required: true
+  bot-token:
+    description: Telegram bot token
+    required: true
+  chat-id:
+    description: Telegram destination chat ID
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Send Telegram message
+      shell: bash
+      env:
+        MESSAGE: ${{ inputs.message }}
+        TELEGRAM_BOT_TOKEN: ${{ inputs.bot-token }}
+        TELEGRAM_CHAT_ID: ${{ inputs.chat-id }}
+      run: |
+        if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
+          hint="Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to enable Telegram notifications."
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "::error::$hint"
+            exit 1
+          fi
+          echo "::warning::$hint"
+          exit 0
+        fi
+
+        curl --fail-with-body --silent --show-error --max-time 30 \
+          --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+          --data-urlencode "text=$MESSAGE" \
+          "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" |
+          jq -e '
+            if .ok == true then true
+            else
+              (.description // "unknown error")
+              | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A")
+              | "::error::Telegram sendMessage: \(.)\n"
+              | halt_error(1)
+            end
+          ' > /dev/null

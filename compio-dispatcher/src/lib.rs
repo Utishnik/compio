@@ -1,16 +1,38 @@
+//! Multithreading dispatcher.
+
+#![allow(unused_features)]
+#![warn(missing_docs)]
+#![deny(rustdoc::broken_intra_doc_links)]
+#![doc(
+    html_logo_url = "https://github.com/compio-rs/compio-logo/raw/refs/heads/master/generated/colored-bold.svg"
+)]
+#![doc(
+    html_favicon_url = "https://github.com/compio-rs/compio-logo/raw/refs/heads/master/generated/colored-bold.svg"
+)]
+
+mod error;
+mod task;
+
 use std::{
     collections::HashSet,
     io,
     num::NonZeroUsize,
-    panic::resume_unwind,
-    thread::{JoinHandle, available_parallelism},
+    panic::{AssertUnwindSafe, catch_unwind},
+    thread::{self, available_parallelism},
 };
 
-use compio_driver::{AsyncifyPool, DispatchError, Dispatchable, ProactorBuilder};
-use compio_runtime::{JoinHandle as CompioJoinHandle, Runtime, SpawnMeta};
+use compio_driver::{AsyncifyPool, Callback, Dispatchable, Oneshot, ProactorBuilder};
+pub use compio_driver::{JoinError, SpawnHandle};
+use compio_runtime::{ResumeUnwind, Runtime, SpawnMeta};
 use crossfire::oneshot;
 use kanal::unbounded;
 
+pub use crate::error::DispatchError;
+use crate::task::Spawning;
+
+/// The error stored in [`DispatchError`] when a task could not be sent to the
+/// dispatcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmptySendError;
 
 /// Generates two versions of a function from a single definition: the named
@@ -40,9 +62,9 @@ macro_rules! track_caller_pair {
 
         $(#[$attr])*
         #[doc = concat!(
-            "Untracked counterpart of [`",
+            "Untracked counterpart of `",
             stringify!($name),
-            "`]: identical, but without `#[track_caller]`."
+            "`: identical, but without `#[track_caller]`."
         )]
         // May be unused inside the crate; it exists so callers can opt out of
         // `#[track_caller]`.
@@ -51,59 +73,41 @@ macro_rules! track_caller_pair {
     };
 }
 
-struct Spawning {
-    task: Box<dyn Spawnable + Send>,
-    meta: SpawnMeta,
-}
-
-trait Spawnable {
-    fn spawn(self: Box<Self>, handle: &Runtime, meta: SpawnMeta) -> CompioJoinHandle<()>;
-}
-
-struct Concrete<F, R> {
+/// A blocking closure sent to the writer-side blocking pool.
+///
+/// Results are delivered through the crossfire oneshot channel, keeping the
+/// dispatcher's public handles consistent with the kanal-based task queue.
+struct BlockingTask<F, R> {
     callback: oneshot::TxOneshot<R>,
     func: F,
 }
 
-impl<F, R> Concrete<F, R> {
-    pub fn new(func: F) -> (Self, oneshot::RxOneshot<R>) {
-        let (tx, rx) = oneshot::oneshot();
-        (Self { callback: tx, func }, rx)
+impl<F, R> BlockingTask<F, R> {
+    fn new(func: F) -> (Self, oneshot::RxOneshot<R>) {
+        let (callback, rx) = oneshot::oneshot();
+        (Self { callback, func }, rx)
     }
 }
 
-impl<F, R> Spawnable for Concrete<F, R>
-where
-    F: AsyncFnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    fn spawn(self: Box<Self>, handle: &Runtime, meta: SpawnMeta) -> CompioJoinHandle<()> {
-        let Concrete { callback, func } = *self;
-        handle.spawn_at(
-            async move {
-                let res = func().await;
-                callback.send(res);
-            },
-            meta,
-        )
-    }
-}
-
-impl<F, R> Dispatchable for Concrete<F, R>
+impl<F, R> Dispatchable for BlockingTask<F, R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    fn run(self: Box<Self>) {
-        let Concrete { callback, func } = *self;
+    type Output = ();
+
+    fn run(self) {
+        let Self { callback, func } = self;
         let res = func();
         callback.send(res);
     }
 }
 
+/// The dispatcher. It manages the threads and dispatches the tasks.
+#[derive(Debug)]
 pub struct Dispatcher {
     sender: kanal::Sender<Spawning>,
-    threads: Vec<JoinHandle<()>>,
+    workers: Vec<SpawnHandle<()>>,
     pool: AsyncifyPool,
 }
 
@@ -126,64 +130,66 @@ impl Dispatcher {
             // closures the threads run, and every worker belongs to this call.
             let meta = SpawnMeta::capture().named("dispatcher::worker");
 
-            let threads = (0..nthreads)
-                .map({
-                    |index| {
-                        let proactor_builder = proactor_builder.clone();
-                        let receiver = receiver.clone();
+            let mut workers = Vec::with_capacity(nthreads);
+            for index in 0..nthreads {
+                let proactor_builder = proactor_builder.clone();
+                let receiver = receiver.clone();
 
-                        let thread_builder = std::thread::Builder::new();
-                        let thread_builder = if let Some(s) = stack_size {
-                            thread_builder.stack_size(s)
-                        } else {
-                            thread_builder
-                        };
-                        let thread_builder = if let Some(f) = &mut names {
-                            thread_builder.name(f(index))
-                        } else {
-                            thread_builder
-                        };
+                let thread_builder = thread::Builder::new();
+                let thread_builder = if let Some(s) = stack_size {
+                    thread_builder.stack_size(s)
+                } else {
+                    thread_builder
+                };
+                let thread_builder = if let Some(f) = &mut names {
+                    thread_builder.name(f(index))
+                } else {
+                    thread_builder
+                };
 
-                        let cpus = if let Some(f) = &mut thread_affinity {
-                            f(index)
-                        } else {
-                            HashSet::new()
-                        };
-                        thread_builder.spawn(move || {
-                            Runtime::builder()
-                                .with_proactor(proactor_builder)
-                                .thread_affinity(cpus)
-                                .build()
-                                .expect("cannot create compio runtime")
-                                .block_on_at(
-                                    async move {
-                                        while let Ok(Spawning { task: f, meta }) =
-                                            receiver.as_async().recv().await
-                                        {
-                                            let task = Runtime::with_current(|rt| f.spawn(rt, meta));
-                                            if concurrent {
-                                                task.detach()
-                                            } else {
-                                                task.await.ok();
-                                            }
-                                        }
-                                    },
-                                    meta,
-                                );
-                        })
-                    }
-                })
-                .collect::<io::Result<Vec<_>>>()?;
+                let cpus = if let Some(f) = &mut thread_affinity {
+                    f(index)
+                } else {
+                    HashSet::new()
+                };
+                let (handle, callback) = Oneshot.prepare::<()>();
+                let worker = move || {
+                    Runtime::builder()
+                        .with_proactor(proactor_builder)
+                        .thread_affinity(cpus)
+                        .build()
+                        .expect("cannot create compio runtime")
+                        .block_on_at(
+                            async move {
+                                while let Ok(spawning) = receiver.as_async().recv().await {
+                                    let task = spawning.spawn();
+                                    if concurrent {
+                                        task.detach()
+                                    } else {
+                                        task.await.ok();
+                                    }
+                                }
+                            },
+                            meta,
+                        );
+                };
+                thread_builder.spawn(move || {
+                    let result = catch_unwind(AssertUnwindSafe(worker));
+                    ignore_panic(|| callback(result));
+                })?;
+                workers.push(handle);
+            }
 
             Ok(Self {
                 sender,
-                threads,
+                workers,
                 pool,
             })
         }
     }
 
     track_caller_pair! {
+        /// Create the dispatcher with default config.
         pub fn new => new_untracked
         () -> io::Result<Self> {
             Self::builder().build()
@@ -191,32 +197,19 @@ impl Dispatcher {
     }
 
     track_caller_pair! {
-        /// Dispatch a task to the threads
+        /// Dispatch a task to the threads and expose the raw send error.
         ///
-        /// The provided `f` should be [`Send`] because it will be send to another
-        /// thread before calling. The returned [`Future`] need not to be [`Send`]
-        /// because it will be executed on only one thread.
-        ///
-        /// # Error
-        ///
-        /// If all threads have panicked, this method will return an error with the
-        /// sent closure.
+        /// Equivalent to [`Dispatcher::dispatch`], but keeps the underlying
+        /// [`kanal::SendError`] instead of discarding the task.
+        #[allow(private_interfaces)]
         pub fn dispatch_res_task => dispatch_untracked_res_task
         <F, R>(&self, f: F) -> Result<oneshot::RxOneshot<R>, DispatchError<kanal::SendError<Spawning>>>
         where
             F: AsyncFnOnce() -> R + Send + 'static,
             R: Send + 'static,
         {
-            let (concrete, rx) = Concrete::new(f);
-
             let meta = SpawnMeta::capture().named("dispatch");
-            match self.sender.send(Spawning {
-                task: Box::new(concrete),
-                meta,
-            }) {
-                Ok(_) => Ok(rx),
-                Err(err) => Err(DispatchError(err)),
-            }
+            Spawning::send_raw(&self.sender, f, meta).map_err(DispatchError)
         }
     }
 
@@ -237,16 +230,8 @@ impl Dispatcher {
             F: AsyncFnOnce() -> R + Send + 'static,
             R: Send + 'static,
         {
-            let (concrete, rx) = Concrete::new(f);
-
             let meta = SpawnMeta::capture().named("dispatch");
-            match self.sender.send(Spawning {
-                task: Box::new(concrete),
-                meta,
-            }) {
-                Ok(_) => Ok(rx),
-                Err(_) => Err(DispatchError(EmptySendError)),
-            }
+            Spawning::send(&self.sender, f, meta).map_err(|_| DispatchError(EmptySendError))
         }
     }
 
@@ -261,12 +246,8 @@ impl Dispatcher {
     /// builder. So any configuration of the proactor's blocking pool will be
     /// applied to the dispatcher.
     ///
-    /// # Error
-    ///
-    /// If all threads are busy and the thread pool is full, this method will
-    /// return an error with the original closure. The limit can be configured
-    /// with [`DispatcherBuilder::proactor_builder`] and
-    /// [`ProactorBuilder::thread_pool_limit`].
+    /// The returned result is kept for API compatibility: the blocking pool
+    /// queues tasks without waiting, so sending never fails.
     pub fn dispatch_blocking<Fn, R>(
         &self,
         f: Fn,
@@ -275,42 +256,40 @@ impl Dispatcher {
         Fn: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let (concrete, rx) = Concrete::new(f);
-
-        self.pool
-            .dispatch(concrete)
-            .map_err(|e| DispatchError(e.0.func))?;
-
+        let (task, rx) = BlockingTask::new(f);
+        let _ = self.pool.dispatch(task);
         Ok(rx)
     }
 
-    /// Stop the dispatcher and wait for the threads to complete. If there is a
-    /// thread panicked, this method will resume the panic.
+    /// Stop the dispatcher and wait for all worker runtimes to shut down.
+    ///
+    /// This does not wait for thread-local destructors, which may themselves
+    /// need the calling runtime to make progress.
+    ///
+    /// # Panics
+    ///
+    /// If a worker runtime panicked, resume its panic after all runtimes have
+    /// stopped. Task panics are reported through their handles.
     pub async fn join(self) -> io::Result<()> {
         drop(self.sender);
-        let (tx, rx) = crossfire::oneshot::oneshot::<Vec<_>>();
-        if let Err(f) = self.pool.dispatch({
-            move || {
-                let results = self
-                    .threads
-                    .into_iter()
-                    .map(|thread| thread.join())
-                    .collect();
-                tx.send(results);
+        let mut result = Ok(());
+        for worker in self.workers {
+            let Err(error) = worker.await else {
+                continue;
+            };
+            if result.is_ok() {
+                result = Err(error);
+            } else {
+                ignore_panic(|| drop(error));
             }
-        }) {
-            std::thread::spawn(f.0);
         }
-        let results = rx
-            .await
-            .map_err(|_| io::Error::other("the join task cancelled unexpectedly"))?;
-        for res in results {
-            res.unwrap_or_else(|e| resume_unwind(e));
-        }
-        Ok(())
+        result
+            .resume_unwind()
+            .ok_or_else(|| io::Error::other("dispatcher stopped without a result"))
     }
 }
 
+/// A builder for [`Dispatcher`].
 pub struct DispatcherBuilder {
     nthreads: usize,
     concurrent: bool,
@@ -386,5 +365,12 @@ impl DispatcherBuilder {
 impl Default for DispatcherBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn ignore_panic(f: impl FnOnce()) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(f)) {
+        // Dropping a discarded result or panic payload can itself panic.
+        std::mem::forget(panic);
     }
 }

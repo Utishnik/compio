@@ -1,4 +1,8 @@
-use std::{marker::PhantomData, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{
+    marker::PhantomData,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use super::CancelOnDrop;
 use crate::sys::{extra::IourExtra, prelude::*};
@@ -16,26 +20,25 @@ cfg_select! {
 
 cfg_select! {
     feature = "io-uring-sqe128" => {
-        use io_uring::squeue::Entry128 as SEntry;
+        pub(crate) use io_uring::squeue::Entry128 as SEntry;
     }
     _ => {
-        use io_uring::squeue::Entry as SEntry;
+        pub(crate) use io_uring::squeue::Entry as SEntry;
     }
 }
 
-use flume::{Receiver, Sender};
 use io_uring::{
     EnterFlags, IoUring,
     cqueue::more,
-    opcode::{AsyncCancel, AsyncCancel2, PollAdd},
+    opcode::{AsyncCancel, AsyncCancel2, Close, OpenAt, PollAdd},
     types::{CancelBuilder, Fd, SubmitArgs, Timespec},
 };
 use slotmap::{DefaultKey, SlotMap};
 
 use crate::{
-    AsyncifyPool, DriverType, Entry, ProactorBuilder,
+    AsyncifyPool, CompletionQueue, DriverType, ProactorBuilder,
     key::{BorrowedKey, ErasedKey},
-    panic::catch_unwind_io,
+    op::OpCodeFlag,
     sys::pal::is_kernel_at_least,
 };
 
@@ -53,6 +56,11 @@ bitflags::bitflags! {
         /// See io_uring_enter(2):
         /// <https://man7.org/linux/man-pages/man2/io_uring_enter.2.html>
         const NO_IOWAIT = 1 << 1;
+        /// Ordinary interrupt-driven rings can reap CQEs without entering.
+        const SKIP_EMPTY_ENTER = 1 << 2;
+
+        /// Do not hand operations to a ring that cannot submit them yet.
+        const DISABLED = 1 << 3;
     }
 }
 
@@ -60,9 +68,7 @@ bitflags::bitflags! {
 pub(crate) struct Driver {
     inner: IoUring<SEntry, CEntry>,
     notifier: Notifier,
-    pool: AsyncifyPool,
-    completed_tx: Sender<Entry>,
-    completed_rx: Receiver<Entry>,
+    pool: AsyncifyPool<CompletionQueue>,
     flags: DriverFlags,
     drop_timeout: Duration,
     /// Keys leaked via `into_raw()` into io_uring user_data.
@@ -86,6 +92,17 @@ impl Driver {
     pub fn new(builder: &ProactorBuilder) -> io::Result<Self> {
         instrument!(compio_log::Level::TRACE, "new", ?builder);
         trace!("new iour driver");
+        let iopoll = builder.iopoll || builder.hybrid_iopoll;
+        if iopoll {
+            let allowed =
+                OpCodeFlag::Read | OpCodeFlag::Readv | OpCodeFlag::Write | OpCodeFlag::Writev;
+            if !allowed.contains(builder.op_flags) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "requested opcodes are unavailable with IOPOLL",
+                ));
+            }
+        }
         // if op_flags is empty, this loop will not run
         for code in builder.op_flags.get_codes() {
             if !is_op_supported(code) {
@@ -97,6 +114,27 @@ impl Driver {
         }
         let notifier = Notifier::new()?;
         let mut io_uring_builder = IoUring::builder();
+        if iopoll {
+            io_uring_builder.setup_iopoll();
+        }
+        if builder.hybrid_iopoll {
+            io_uring_builder.setup_hybrid_iopoll();
+        }
+        if builder.clamp {
+            io_uring_builder.setup_clamp();
+        }
+        if let Some(fd) = builder.attach_wq {
+            io_uring_builder.setup_attach_wq(fd);
+        }
+        if builder.r_disabled {
+            io_uring_builder.setup_r_disabled();
+        }
+        if builder.submit_all {
+            io_uring_builder.setup_submit_all();
+        }
+        if builder.no_sqarray {
+            io_uring_builder.setup_no_sqarray();
+        }
         if let Some(sqpoll_idle) = builder.sqpoll_idle {
             io_uring_builder.setup_sqpoll(sqpoll_idle.as_millis() as _);
             if let Some(cpu) = builder.sqpoll_cpu {
@@ -105,14 +143,18 @@ impl Driver {
         }
         if builder.single_issuer {
             io_uring_builder.setup_single_issuer();
-            if builder.defer_taskrun {
-                io_uring_builder.setup_defer_taskrun();
-            }
+        }
+        let defer_taskrun = builder.single_issuer && builder.defer_taskrun;
+        if defer_taskrun {
+            io_uring_builder.setup_defer_taskrun();
         }
         if builder.coop_taskrun {
             io_uring_builder.setup_coop_taskrun();
         }
-        if builder.taskrun_flag {
+        // A notified poll requests zero completions. The submitter needs
+        // SQ_TASKRUN to set GETEVENTS and run deferred completions in that
+        // case.
+        if builder.taskrun_flag || defer_taskrun {
             io_uring_builder.setup_taskrun_flag();
         }
         if let Some(cqsize) = builder.cqsize {
@@ -128,23 +170,28 @@ impl Driver {
             submitter.register_eventfd(fd)?;
         }
 
-        let (completed_tx, completed_rx) = flume::unbounded();
-
         // NO_IOWAIT needs kernel 6.15+ (the IORING_FEAT_NO_IOWAIT feature bit)
         // and is meaningless under SQPOLL: the polling thread, not an `enter`
         // wait, drives submission, so there is no CQE wait to mark.
-        let mut flags = DriverFlags::NEED_PUSH_NOTIFIER;
+        let mut flags = DriverFlags::empty();
+        flags.set(DriverFlags::NEED_PUSH_NOTIFIER, !iopoll);
+        flags.set(DriverFlags::DISABLED, builder.r_disabled);
         flags.set(
             DriverFlags::NO_IOWAIT,
             builder.sqpoll_idle.is_none() && inner.params().is_feature_no_iowait(),
         );
+        flags.set(
+            DriverFlags::SKIP_EMPTY_ENTER,
+            !(inner.params().is_setup_sqpoll()
+                || inner.params().is_setup_iopoll()
+                || builder.coop_taskrun
+                || (builder.single_issuer && builder.defer_taskrun)),
+        );
 
         Ok(Self {
             inner,
+            pool: AsyncifyPool::for_driver(builder, notifier.waker()),
             notifier,
-            completed_tx,
-            completed_rx,
-            pool: builder.create_or_get_thread_pool(),
             flags,
             drop_timeout: builder.drop_timeout,
             in_flight: SlotMap::new(),
@@ -156,6 +203,10 @@ impl Driver {
         DriverType::IoUring
     }
 
+    pub fn blocking_pool(&self) -> &AsyncifyPool<CompletionQueue> {
+        &self.pool
+    }
+
     #[allow(dead_code)]
     pub fn as_iour(&self) -> Option<&Self> {
         Some(self)
@@ -164,6 +215,19 @@ impl Driver {
     #[allow(dead_code)]
     pub fn as_iour_mut(&mut self) -> Option<&mut Self> {
         Some(self)
+    }
+
+    pub fn enable_rings(&mut self) -> io::Result<()> {
+        self.inner.submitter().register_enable_rings()?;
+        self.flags.remove(DriverFlags::DISABLED);
+        Ok(())
+    }
+
+    fn check_enabled(&self) -> io::Result<()> {
+        if self.flags.contains(DriverFlags::DISABLED) {
+            return Err(io::Error::from_raw_os_error(libc::EBADFD));
+        }
+        Ok(())
     }
 
     pub fn register_files(&self, fds: &[RawFd]) -> io::Result<()> {
@@ -184,7 +248,7 @@ impl Driver {
         self.inner.submitter().unregister_personality(personality)
     }
 
-    pub(in crate::sys) fn inner(&mut self) -> &mut IoUring<SEntry, CEntry> {
+    pub(crate) fn inner(&mut self) -> &mut IoUring<SEntry, CEntry> {
         &mut self.inner
     }
 
@@ -194,7 +258,10 @@ impl Driver {
 
         // when taskrun is true, there are completed cqes wait to handle, no
         // need to block the submit
-        let want_sqe = if !need_wait || self.inner.submission().taskrun() {
+        let want_sqe = if !need_wait
+            || self.inner.params().is_setup_iopoll()
+            || self.inner.submission().taskrun()
+        {
             0
         } else {
             1
@@ -273,15 +340,6 @@ impl Driver {
         }
     }
 
-    fn poll_blocking(&mut self) -> bool {
-        let mut has_entry = false;
-        while let Ok(entry) = self.completed_rx.try_recv() {
-            entry.notify();
-            has_entry = true;
-        }
-        has_entry
-    }
-
     fn poll_entries(&mut self) -> bool {
         self.drain_completions(CompletionMode::Poll)
     }
@@ -310,9 +368,11 @@ impl Driver {
                     }
                 }
                 _ => {
+                    // SAFETY: Submission retains the key until its terminal
+                    // CQE.
+                    let key = unsafe { BorrowedKey::from_raw(user_data as _) };
                     let flags = entry.flags();
                     if more(flags) {
-                        let key = unsafe { BorrowedKey::from_raw(user_data as _) };
                         let mut key = key.borrow();
                         let mut extra: crate::sys::Extra = IourExtra::new().into();
                         extra.set_flags(flags);
@@ -326,12 +386,7 @@ impl Driver {
                             key.wake_by_ref();
                         }
                     } else {
-                        let entry = create_entry(entry);
-                        let owned = Self::remove_in_flight(&mut self.in_flight, &entry.key, mode);
-                        match mode {
-                            CompletionMode::Poll => entry.notify(),
-                            CompletionMode::Drop => Self::release_on_drop(entry, owned),
-                        }
+                        Self::complete(&mut self.in_flight, key.upgrade(), &entry, mode);
                     }
                 }
             }
@@ -350,6 +405,10 @@ impl Driver {
     pub fn cancel(&mut self, key: ErasedKey) {
         instrument!(compio_log::Level::TRACE, "cancel", ?key);
         trace!("cancel RawOp");
+        // IOPOLL does not support AsyncCancel. Keep the key until its CQE.
+        if self.inner.params().is_setup_iopoll() {
+            return;
+        }
         unsafe {
             #[allow(clippy::useless_conversion)]
             if self
@@ -366,17 +425,6 @@ impl Driver {
                 warn!("could not push AsyncCancel entry");
             }
         }
-    }
-
-    fn push_raw_with_key(&mut self, entry: SEntry, key: ErasedKey) -> io::Result<()> {
-        let user_data = key.as_raw();
-        let entry = entry.user_data(user_data as _);
-        self.push_raw(entry)?; // if push failed, do not leak the key. Drop it upon return.
-
-        let slot = self.in_flight.insert(user_data);
-        key.borrow().extra_mut().as_iour_mut().set_in_flight(slot);
-        key.into_raw();
-        Ok(())
     }
 
     /// Returns true when some entries have been submitted to the kernel.
@@ -402,87 +450,83 @@ impl Driver {
         }
     }
 
-    fn push_raw(&mut self, entry: SEntry) -> io::Result<()> {
-        if self.push_entry(&entry)? {
-            // If the CQEs are consumed here, we should make the driver aware of
-            // it. We should not mask `awake` here, otherwise the driver may
-            // wait for the next event indefinitely.
-            //
-            // Anyway it is not a hot path, so we can afford an extra `write`
-            // syscall here.
-            if self.poll_entries() {
-                self.notifier.waker().wake();
-            }
+    fn poll_after_flush(&mut self) {
+        // Wake the next poll if we consumed its completions while making room.
+        if self.poll_entries() {
+            self.notifier.waker().wake();
         }
-        Ok(())
     }
 
     pub fn push(&mut self, key: ErasedKey) -> Poll<io::Result<usize>> {
         instrument!(compio_log::Level::TRACE, "push", ?key);
-        let mut op_entry = key.borrow().create_entry::<false>();
-        let mut has_fallbacked = false;
-        loop {
-            trace!(fallback = has_fallbacked, "push entry");
-            match op_entry {
-                OpEntry::Submission(entry) => {
-                    if is_op_supported(entry.get_opcode() as _) {
-                        #[allow(clippy::useless_conversion)]
-                        self.push_raw_with_key(entry.into(), key)?;
-                    } else if !has_fallbacked {
-                        op_entry = key.borrow().create_entry::<true>();
-                        has_fallbacked = true;
-                        continue;
-                    } else {
-                        self.push_blocking(key);
-                    }
-                }
-                #[cfg(feature = "io-uring-sqe128")]
-                OpEntry::Submission128(entry) => {
-                    if is_op_supported(entry.get_opcode() as _) {
-                        self.push_raw_with_key(entry, key)?;
-                    } else if !has_fallbacked {
-                        op_entry = key.borrow().create_entry::<true>();
-                        has_fallbacked = true;
-                        continue;
-                    } else {
-                        self.push_blocking(key);
-                    }
-                }
-                OpEntry::Blocking => self.push_blocking(key),
+        self.check_enabled()?;
+        let user_data = key.as_raw();
+        let iopoll = self.inner.params().is_setup_iopoll();
+        let mut op = key.borrow();
+        // Check before queueing: `as_iour_mut` below runs after the kernel can
+        // see `user_data`, where a panic would free the key under it.
+        if !op.extra().is_iour() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`Extra` was created for another driver type",
+            )));
+        }
+        let (extra, carrier) = op.extra_and_carrier_mut();
+        let pushed = carrier.push_into(extra, user_data as _, iopoll, &mut self.inner.submission());
+        let flushed = match pushed {
+            Pushed::Done => false,
+            Pushed::Full(entry) => self.push_entry(&entry)?,
+            Pushed::Blocking => {
+                drop(op);
+                self.push_blocking(key);
+                return Poll::Pending;
             }
-            break;
+        };
+        let slot = self.in_flight.insert(user_data);
+        op.extra_mut().as_iour_mut().set_in_flight(slot);
+        drop(op);
+        key.into_raw();
+
+        // SQPOLL may already have completed this op, so register it before
+        // reaping.
+        if flushed {
+            self.poll_after_flush();
         }
         Poll::Pending
     }
 
     fn push_blocking(&mut self, key: ErasedKey) {
-        let waker = self.waker();
-        let completed = self.completed_tx.clone();
-        // SAFETY: we're submitting into the driver, so it's safe to freeze
-        // here.
-        let mut key = unsafe { key.freeze() };
-        let mut closure = move || {
-            let res = catch_unwind_io(AssertUnwindSafe(|| key.as_mut().carrier.call_blocking()));
-            let _ = completed.send(Entry::new(key.into_inner(), res));
-            waker.wake();
-        };
-        while let Err(e) = self.pool.dispatch(closure) {
-            closure = e.0;
-            std::thread::yield_now();
-        }
+        self.pool.submit(key, |op| op.carrier.call_blocking());
     }
 
     pub fn flush(&mut self) -> bool {
         let succeed = self.submit_auto(Some(Duration::ZERO), false).is_ok();
         // If submission failed, return true to let the driver wake up
         // immediately.
-        !succeed | self.notifier.reset()
+        !succeed | self.notifier.reset() | self.inner.params().is_setup_iopoll()
+    }
+
+    fn needs_enter(&mut self, timeout: Option<Duration>, need_wait: bool) -> bool {
+        // A zero timeout alone can still request a completion or report a
+        // timeout.
+        if !self.in_flight.is_empty()
+            || need_wait
+            || timeout != Some(Duration::ZERO)
+            || !self.flags.contains(DriverFlags::SKIP_EMPTY_ENTER)
+        {
+            return true;
+        }
+
+        // Notifier and cancellation SQEs are not tracked in `in_flight`.
+        let sq = self.inner.submission();
+        !sq.is_empty() || sq.cq_overflow() || sq.taskrun()
     }
 
     pub fn poll(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         instrument!(compio_log::Level::TRACE, "poll", ?timeout);
+        self.check_enabled()?;
 
-        if self.poll_blocking() {
+        if self.pool.poll() {
             return Ok(());
         }
 
@@ -492,23 +536,54 @@ impl Driver {
 
         if self.flags.contains(DriverFlags::NEED_PUSH_NOTIFIER) {
             #[allow(clippy::useless_conversion)]
-            self.push_raw(
-                PollAdd::new(Fd(self.notifier.as_raw_fd()), libc::POLLIN as _)
-                    .multi(true)
-                    .build()
-                    .user_data(Self::NOTIFY)
-                    .into(),
-            )?;
+            let entry = PollAdd::new(Fd(self.notifier.as_raw_fd()), libc::POLLIN as _)
+                .multi(true)
+                .build()
+                .user_data(Self::NOTIFY)
+                .into();
+            if self.push_entry(&entry)? {
+                self.poll_after_flush();
+            }
             self.flags.remove(DriverFlags::NEED_PUSH_NOTIFIER);
         }
 
-        self.submit_auto(timeout, need_wait)?;
+        if self.inner.params().is_setup_iopoll() {
+            self.poll_iopoll(timeout, need_wait)?;
+        } else if self.needs_enter(timeout, need_wait) {
+            self.submit_auto(timeout, need_wait)?;
+        }
 
         self.notifier.set_awake();
         self.poll_entries();
         self.notifier.set_awake();
 
         Ok(())
+    }
+
+    // IOPOLL neither accepts PollAdd nor observes the enter timeout. Park on
+    // the eventfd when idle; otherwise reap with min_complete = 0 so a wake or
+    // a timer can interrupt polling even if the device has not completed yet.
+    fn poll_iopoll(&mut self, timeout: Option<Duration>, need_wait: bool) -> io::Result<()> {
+        if self.in_flight.is_empty() {
+            if need_wait {
+                self.notifier.wait(timeout)?;
+            }
+        } else {
+            let deadline = timeout.and_then(|duration| Instant::now().checked_add(duration));
+            loop {
+                self.submit_auto(None, false)?;
+                if !need_wait || self.notifier.reset() {
+                    break;
+                }
+                if !self.inner.completion().is_empty() {
+                    return Ok(());
+                }
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+        }
+        self.notifier.clear()
     }
 
     pub fn waker(&self) -> Waker {
@@ -522,33 +597,32 @@ impl Driver {
         key.borrow().carrier.pop_multishot()
     }
 
-    /// Take an op out of the `in_flight` map. The slot lives in the op's
-    /// extra, and is only set while the op is in flight.
-    ///
-    /// Returns whether the driver still owned the leaked key reference.
-    fn remove_in_flight(
+    /// Retire the in-flight slot before delivering the terminal CQE.
+    fn complete(
         in_flight: &mut SlotMap<DefaultKey, usize>,
-        key: &ErasedKey,
+        key: ErasedKey,
+        entry: &CEntry,
         mode: CompletionMode,
-    ) -> bool {
-        let Some(slot) = key.borrow().extra_mut().as_iour_mut().take_in_flight() else {
-            return false;
-        };
-        let removed = in_flight.remove(slot);
-        debug_assert!(
-            mode == CompletionMode::Drop || removed == Some(key.as_raw()),
-            "in-flight slot does not point at the completing key"
-        );
-        removed.is_some()
-    }
-
-    /// Release a terminal completion during shutdown, without waking anything.
-    fn release_on_drop(entry: Entry, owned: bool) {
-        let key = entry.into_key();
-        if owned {
-            drop(key);
-        } else {
+    ) {
+        let mut op = key.borrow();
+        let extra = op.extra_mut();
+        let removed = extra
+            .as_iour_mut()
+            .take_in_flight()
+            .and_then(|slot| in_flight.remove(slot));
+        if mode == CompletionMode::Poll {
+            debug_assert_eq!(
+                removed,
+                Some(key.as_raw()),
+                "in-flight slot does not point at the completing key"
+            );
+            extra.set_flags(entry.flags());
+            #[cfg(feature = "io-uring-cqe32")]
+            extra.set_big_cqe(*entry.big_cqe());
+            op.set_result(create_result(entry.result()));
+        } else if removed.is_none() {
             warn!("terminal CQE for an op not in flight; leaking its key");
+            drop(op);
             let _ = key.into_raw();
         }
     }
@@ -560,7 +634,7 @@ impl Driver {
 
     /// Ask the kernel to cancel everything still in flight.
     fn cancel_in_flight(&mut self) {
-        if self.in_flight.is_empty() {
+        if self.in_flight.is_empty() || self.inner.params().is_setup_iopoll() {
             return;
         }
 
@@ -602,6 +676,10 @@ impl Driver {
 
     /// Wait until at least one completion arrives or `timeout` expires.
     fn wait_for_completion(&mut self, timeout: Duration) -> io::Result<()> {
+        if self.inner.params().is_setup_iopoll() {
+            // The shutdown loop owns the deadline.
+            return self.submit_auto(None, false);
+        }
         let timespec = timespec(timeout);
         let args = SubmitArgs::new().timespec(&timespec);
         self.inner.submitter().submit_with_args(1, &args)?;
@@ -638,21 +716,20 @@ impl CancelOnDrop for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        let timeout = self.drop_timeout;
-        self.shutdown(timeout);
+        let deadline = self.shutdown(self.drop_timeout);
+        self.pool.drain_for_drop(deadline);
     }
 }
 
-fn create_entry(cq_entry: CEntry) -> Entry {
-    let result = cq_entry.result();
-    let result = create_result(result);
-    let key = unsafe { ErasedKey::from_raw(cq_entry.user_data() as _) };
-    let mut entry = Entry::new(key, result);
-    entry.set_flags(cq_entry.flags());
-    #[cfg(feature = "io-uring-cqe32")]
-    entry.set_big_cqe(*cq_entry.big_cqe());
-
-    entry
+/// Whether an SQE may be pushed to the ring.
+pub(super) fn can_submit(iopoll: bool, entry: &SEntry) -> bool {
+    let code = entry.get_opcode() as u8;
+    // File setup and teardown cannot use a polled ring. Use the existing
+    // blocking path, in particular to release the fd owned by Close.
+    if iopoll && matches!(code, OpenAt::CODE | Close::CODE) {
+        return false;
+    }
+    is_op_supported(entry)
 }
 
 fn create_result(result: i32) -> io::Result<usize> {

@@ -2,25 +2,29 @@ use std::{
     collections::VecDeque,
     fmt::Debug,
     net::{IpAddr, SocketAddr},
-    pin::{Pin, pin},
+    ops::Deref,
+    pin::Pin,
+    sync::atomic::Ordering,
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
 use compio_buf::bytes::Bytes;
 use compio_log::Instrument;
-use compio_runtime::{JoinHandle, SpawnMeta};
+use compio_runtime::{
+    JoinHandle, SpawnMeta,
+    time::{Sleep, sleep_until},
+};
 use flume::{Receiver, Sender};
 use futures_util::{
-    FutureExt, StreamExt,
-    future::{self, Fuse, FusedFuture, LocalBoxFuture},
-    select, stream,
+    StreamExt,
+    future::{self, LocalBoxFuture},
 };
 #[cfg(rustls)]
 use quinn_proto::crypto::rustls::HandshakeData;
 use quinn_proto::{
-    ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent, StreamId, VarInt,
-    congestion::Controller,
+    ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent, StreamId,
+    TransportError, TransportErrorCode, VarInt, congestion::Controller,
 };
 use rustc_hash::FxHashMap as HashMap;
 use thiserror::Error;
@@ -28,6 +32,8 @@ use thiserror::Error;
 use crate::{
     RecvStream, SendStream, Socket,
     sync::{
+        atomic::AtomicUsize,
+        event::Event,
         mutex_blocking::{Mutex, MutexGuard},
         shared::Shared,
     },
@@ -45,7 +51,12 @@ pub(crate) struct ConnectionState {
     pub(crate) error: Option<ConnectionError>,
     connected: bool,
     worker: Option<JoinHandle<()>>,
-    poller: Option<Waker>,
+    /// The worker has finished: the connection is drained.
+    drained: bool,
+    /// Wakes the `closed()` calls waiting for the connection to drain. A
+    /// dropped `closed()` drops its listener, so it leaves nothing behind.
+    on_drained: Event,
+    driver_waker: Option<Waker>,
     on_connected: Option<Waker>,
     on_handshake_data: Option<Waker>,
     datagram_received: VecDeque<Waker>,
@@ -82,14 +93,63 @@ impl ConnectionState {
     }
 
     fn close(&mut self, error_code: VarInt, reason: Bytes) {
-        self.conn.close(Instant::now(), error_code, reason);
+        self.conn.close(crate::now(), error_code, reason);
         self.terminate(ConnectionError::LocallyClosed);
         self.wake();
     }
 
     pub(crate) fn wake(&mut self) {
-        if let Some(waker) = self.poller.take() {
+        if let Some(waker) = self.driver_waker.take() {
             waker.wake()
+        }
+    }
+
+    fn register_driver(&mut self, waker: &Waker) {
+        match &mut self.driver_waker {
+            Some(existing) => existing.clone_from(waker),
+            None => self.driver_waker = Some(waker.clone()),
+        }
+    }
+
+    fn forward_app_events(&mut self) {
+        while let Some(event) = self.conn.poll() {
+            use quinn_proto::Event::*;
+            match event {
+                HandshakeDataReady => {
+                    if let Some(waker) = self.on_handshake_data.take() {
+                        waker.wake()
+                    }
+                }
+                Connected => {
+                    self.connected = true;
+                    if let Some(waker) = self.on_connected.take() {
+                        waker.wake()
+                    }
+                    if self.conn.side().is_client() && !self.conn.accepted_0rtt() {
+                        // Wake up rejected 0-RTT streams so they can fail
+                        // immediately with `ZeroRttRejected` errors.
+                        wake_all_streams(&mut self.writable);
+                        wake_all_streams(&mut self.readable);
+                        wake_all_streams(&mut self.stopped);
+                    }
+                }
+                ConnectionLost { reason } => self.terminate(reason.into()),
+                Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.readable),
+                Stream(StreamEvent::Writable { id }) => wake_stream(id, &mut self.writable),
+                Stream(StreamEvent::Finished { id }) => wake_stream(id, &mut self.stopped),
+                Stream(StreamEvent::Stopped { id, .. }) => {
+                    wake_stream(id, &mut self.stopped);
+                    wake_stream(id, &mut self.writable);
+                }
+                Stream(StreamEvent::Available { dir }) => self.stream_available[dir as usize]
+                    .drain(..)
+                    .for_each(Waker::wake),
+                Stream(StreamEvent::Opened { dir }) => self.stream_opened[dir as usize]
+                    .drain(..)
+                    .for_each(Waker::wake),
+                DatagramReceived => self.datagram_received.drain(..).for_each(Waker::wake),
+                DatagramsUnblocked => self.datagrams_unblocked.drain(..).for_each(Waker::wake),
+            }
         }
     }
 
@@ -116,18 +176,51 @@ fn wake_all_streams(wakers: &mut HashMap<StreamId, Waker>) {
     wakers.drain().for_each(|(_, waker)| waker.wake())
 }
 
+// Polled again by the same task, e.g. from h3 or a `select!` loop, a waiter
+// must not register another waker each time.
+fn register(wakers: &mut VecDeque<Waker>, waker: &Waker) {
+    if !wakers.iter().any(|w| w.will_wake(waker)) {
+        wakers.push_back(waker.clone());
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ConnectionInner {
     state: Mutex<ConnectionState>,
     handle: ConnectionHandle,
-    socket: Socket,
     events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
     events_rx: Receiver<ConnectionEvent>,
+    // Handles to this connection, not counting its driver.
+    ref_count: AtomicUsize,
 }
 
-fn implicit_close(this: &Shared<ConnectionInner>) {
-    if Shared::strong_count(this) == 2 {
-        this.state().close(0u32.into(), Bytes::new())
+/// A counted handle to a connection, closing it once the last one is dropped.
+#[derive(Debug)]
+pub(crate) struct ConnectionRef(Shared<ConnectionInner>);
+
+impl Clone for ConnectionRef {
+    fn clone(&self) -> Self {
+        self.ref_count.fetch_add(1, Ordering::Relaxed);
+        Self(self.0.clone())
+    }
+}
+
+impl Drop for ConnectionRef {
+    fn drop(&mut self) {
+        if self.ref_count.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let mut state = self.state();
+            if !state.conn.is_closed() {
+                state.close(0u32.into(), Bytes::new());
+            }
+        }
+    }
+}
+
+impl Deref for ConnectionRef {
+    type Target = ConnectionInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -135,7 +228,6 @@ impl ConnectionInner {
     fn new(
         handle: ConnectionHandle,
         conn: quinn_proto::Connection,
-        socket: Socket,
         events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
         events_rx: Receiver<ConnectionEvent>,
     ) -> Self {
@@ -145,7 +237,9 @@ impl ConnectionInner {
                 connected: false,
                 error: None,
                 worker: None,
-                poller: None,
+                drained: false,
+                on_drained: Event::new(),
+                driver_waker: None,
                 on_connected: None,
                 on_handshake_data: None,
                 datagram_received: VecDeque::new(),
@@ -157,9 +251,9 @@ impl ConnectionInner {
                 stopped: HashMap::default(),
             }),
             handle,
-            socket,
             events_tx,
             events_rx,
+            ref_count: AtomicUsize::new(1),
         }
     }
 
@@ -178,124 +272,67 @@ impl ConnectionInner {
         }
     }
 
-    async fn run(&self) {
-        let mut poller = stream::poll_fn(|cx| {
-            let mut state = self.state();
-            let ready = state.poller.is_none();
-            match &state.poller {
-                Some(waker) if waker.will_wake(cx.waker()) => {}
-                _ => state.poller = Some(cx.waker().clone()),
-            };
-            if ready {
-                Poll::Ready(Some(()))
-            } else {
-                Poll::Pending
-            }
-        })
-        .fuse();
-
+    async fn run(&self, socket: Socket) {
         let mut timer = Timer::new();
-        let mut event_stream = self.events_rx.stream().ready_chunks(100);
-        let mut send_buf = Some(Vec::with_capacity(self.state().conn.current_mtu() as usize));
-        let mut transmit_fut = pin!(Fuse::terminated());
+        let mut event_stream = self.events_rx.stream();
+        let mut transmitter = Transmitter::new();
 
-        loop {
-            let mut state = select! {
-                _ = poller.select_next_some() => self.state(),
-                _ = timer => {
-                    timer.reset(None);
-                    let mut state = self.state();
-                    state.conn.handle_timeout(Instant::now());
-                    state
-                }
-                events = event_stream.select_next_some() => {
-                    let mut state = self.state();
-                    for event in events {
-                        match event {
-                            ConnectionEvent::Close(error_code, reason) => state.close(error_code, reason),
-                            ConnectionEvent::Proto(event) => state.conn.handle_event(event),
-                        }
+        future::poll_fn(|cx| {
+            let mut state = self.state();
+
+            while let Poll::Ready(event) = event_stream.poll_next_unpin(cx) {
+                let Some(event) = event else {
+                    // The events above may have closed the connection.
+                    state.forward_app_events();
+                    if state.error.is_none() {
+                        state.terminate(ConnectionError::TransportError(TransportError {
+                            code: TransportErrorCode::INTERNAL_ERROR,
+                            frame: None,
+                            reason: "endpoint driver exited".into(),
+                        }));
                     }
-                    state
-                },
-                buf = transmit_fut => {
-                    // The following line is required to avoid "type annotations needed" error
-                    let mut buf: Vec<_> = buf;
-                    buf.clear();
-                    send_buf = Some(buf);
-                    self.state()
-                },
-            };
-
-            if let Some(mut buf) = send_buf.take() {
-                let mtu = state.conn.current_mtu() as usize;
-                if let Some(transmit) = state.conn.poll_transmit(
-                    Instant::now(),
-                    // larger GSO batches than the max UDP payload over IPv4
-                    // fail with `EMSGSIZE`
-                    self.socket.max_gso_segments().min(65507 / mtu).max(1),
-                    &mut buf,
-                ) {
-                    transmit_fut.set(async move { self.socket.send(buf, &transmit).await }.fuse())
-                } else {
-                    send_buf = Some(buf);
-                }
-            }
-
-            timer.reset(state.conn.poll_timeout());
-
-            while let Some(event) = state.conn.poll_endpoint_events() {
-                let _ = self.events_tx.send((self.handle, event));
-            }
-
-            while let Some(event) = state.conn.poll() {
-                use quinn_proto::Event::*;
+                    return Poll::Ready(());
+                };
                 match event {
-                    HandshakeDataReady => {
-                        if let Some(waker) = state.on_handshake_data.take() {
-                            waker.wake()
-                        }
-                    }
-                    Connected => {
-                        state.connected = true;
-                        if let Some(waker) = state.on_connected.take() {
-                            waker.wake()
-                        }
-                        if state.conn.side().is_client() && !state.conn.accepted_0rtt() {
-                            // Wake up rejected 0-RTT streams so they can fail
-                            // immediately with
-                            // `ZeroRttRejected` errors.
-                            wake_all_streams(&mut state.writable);
-                            wake_all_streams(&mut state.readable);
-                            wake_all_streams(&mut state.stopped);
-                        }
-                    }
-                    ConnectionLost { reason } => state.terminate(reason.into()),
-                    Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut state.readable),
-                    Stream(StreamEvent::Writable { id }) => wake_stream(id, &mut state.writable),
-                    Stream(StreamEvent::Finished { id }) => wake_stream(id, &mut state.stopped),
-                    Stream(StreamEvent::Stopped { id, .. }) => {
-                        wake_stream(id, &mut state.stopped);
-                        wake_stream(id, &mut state.writable);
-                    }
-                    Stream(StreamEvent::Available { dir }) => state.stream_available[dir as usize]
-                        .drain(..)
-                        .for_each(Waker::wake),
-                    Stream(StreamEvent::Opened { dir }) => state.stream_opened[dir as usize]
-                        .drain(..)
-                        .for_each(Waker::wake),
-                    DatagramReceived => state.datagram_received.drain(..).for_each(Waker::wake),
-                    DatagramsUnblocked => state.datagrams_unblocked.drain(..).for_each(Waker::wake),
+                    ConnectionEvent::Close(error_code, reason) => state.close(error_code, reason),
+                    ConnectionEvent::Proto(event) => state.conn.handle_event(event),
                 }
             }
+
+            let mut keep_going = transmitter.drive(&socket, &mut state.conn, cx);
+            keep_going |= timer.drive(&mut state.conn, cx);
+
+            // Hold `Drained` back until in-flight sends finish.
+            if !state.conn.is_drained() || transmitter.is_empty() {
+                while let Some(event) = state.conn.poll_endpoint_events() {
+                    let _ = self.events_tx.send((self.handle, event));
+                }
+            }
+
+            state.forward_app_events();
 
             if state.conn.is_drained() {
-                break;
+                if transmitter.is_empty() {
+                    return Poll::Ready(());
+                }
+                return Poll::Pending;
             }
-        }
 
+            if keep_going {
+                cx.waker().wake_by_ref();
+            } else {
+                state.register_driver(cx.waker());
+            }
+
+            Poll::Pending
+        })
+        .await;
+
+        let mut state = self.state();
+        state.drained = true;
+        state.on_drained.notify(usize::MAX);
         // Break the reference cycle.
-        if let Some(worker) = self.state().worker.take() {
+        if let Some(worker) = state.worker.take() {
             worker.detach();
         }
     }
@@ -365,7 +402,7 @@ macro_rules! conn_fn {
         /// Peer addresses and connection IDs can change, but this value will remain
         /// fixed for the lifetime of the connection.
         pub fn stable_id(&self) -> usize {
-            Shared::as_ptr(&self.0) as usize
+            Shared::as_ptr(&self.0.0) as usize
         }
 
         /// Derive keying material from this connection's TLS session secrets.
@@ -397,7 +434,7 @@ macro_rules! conn_fn {
 /// In-progress connection attempt future
 #[derive(Debug)]
 #[must_use = "futures/streams/sinks do nothing unless you `.await` or poll them"]
-pub struct Connecting(Shared<ConnectionInner>);
+pub struct Connecting(ConnectionRef);
 
 impl Connecting {
     conn_fn!();
@@ -410,9 +447,7 @@ impl Connecting {
         events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
         events_rx: Receiver<ConnectionEvent>,
     ) -> Self {
-        let inner = Shared::new(ConnectionInner::new(
-            handle, conn, socket, events_tx, events_rx,
-        ));
+        let inner = Shared::new(ConnectionInner::new(handle, conn, events_tx, events_rx));
         // Name the task: the caller of this is compio rather than user code, so
         // its location alone does not say what the task is.
         // Unlike the endpoint's worker, this one can be attributed to the user:
@@ -422,12 +457,12 @@ impl Connecting {
         let worker = compio_runtime::spawn_at(
             {
                 let inner = inner.clone();
-                async move { inner.run().await }.in_current_span()
+                async move { inner.run(socket).await }.in_current_span()
             },
             meta,
         );
         inner.state().worker = Some(worker);
-        Self(inner)
+        Self(ConnectionRef(inner))
     }
 
     /// Parameters negotiated during the handshake.
@@ -528,15 +563,12 @@ impl Future for Connecting {
     }
 }
 
-impl Drop for Connecting {
-    fn drop(&mut self) {
-        implicit_close(&self.0)
-    }
-}
-
 /// A QUIC connection.
+///
+/// Once every handle, including streams, is dropped, the connection is closed
+/// with error code 0, abandoning any data not yet delivered.
 #[derive(Debug, Clone)]
-pub struct Connection(Shared<ConnectionInner>);
+pub struct Connection(ConnectionRef);
 
 impl Connection {
     conn_fn!();
@@ -663,9 +695,17 @@ impl Connection {
 
     /// Wait for the connection to be closed for any reason.
     pub async fn closed(&self) -> ConnectionError {
-        let worker = self.0.state().worker.take();
-        if let Some(worker) = worker {
-            let _ = worker.await;
+        // Wait for the worker to finish without owning its handle: dropping
+        // this future must not cancel the task that drives the connection.
+        loop {
+            let listener = {
+                let state = self.0.state();
+                if state.drained {
+                    break;
+                }
+                state.on_drained.listen()
+            };
+            listener.await;
         }
 
         self.0.try_state().unwrap_err()
@@ -683,7 +723,7 @@ impl Connection {
         if let Some(bytes) = state.conn.datagrams().recv() {
             return Poll::Ready(Ok(bytes));
         }
-        state.datagram_received.push_back(cx.waker().clone());
+        register(&mut state.datagram_received, cx.waker());
         Poll::Pending
     }
 
@@ -697,6 +737,29 @@ impl Connection {
     /// Receive an application datagram.
     pub async fn recv_datagram(&self) -> Result<Bytes, ConnectionError> {
         future::poll_fn(|cx| self.poll_recv_datagram(cx)).await
+    }
+
+    /// Receive multiple application datagrams. Waits for at least one, then
+    /// fills `bufs` with as many as are available and returns how many were
+    /// written.
+    pub async fn recv_datagrams(&self, bufs: &mut [Bytes]) -> Result<usize, ConnectionError> {
+        if bufs.is_empty() {
+            return Ok(0);
+        }
+        future::poll_fn(|cx| {
+            let mut state = self.0.try_state()?;
+            let mut datagrams = state.conn.datagrams();
+            let n = bufs
+                .iter_mut()
+                .map_while(|buf| datagrams.recv().map(|datagram| *buf = datagram))
+                .count();
+            if n > 0 {
+                return Poll::Ready(Ok(n));
+            }
+            register(&mut state.datagram_received, cx.waker());
+            Poll::Pending
+        })
+        .await
     }
 
     fn try_send_datagram(
@@ -715,9 +778,7 @@ impl Connection {
                 Disabled => Ok(SendDatagramError::Disabled),
                 TooLarge => Ok(SendDatagramError::TooLarge),
                 Blocked(data) => {
-                    state
-                        .datagrams_unblocked
-                        .push_back(cx.unwrap().waker().clone());
+                    register(&mut state.datagrams_unblocked, cx.unwrap().waker());
                     Err(data)
                 }
             })?;
@@ -771,7 +832,7 @@ impl Connection {
             )))
         } else {
             if let Some(cx) = cx {
-                state.stream_available[dir as usize].push_back(cx.waker().clone());
+                register(&mut state.stream_available[dir as usize], cx.waker());
             }
             Poll::Pending
         }
@@ -847,7 +908,7 @@ impl Connection {
             state.wake();
             Poll::Ready(Ok((stream, state.conn.is_handshaking())))
         } else {
-            state.stream_opened[dir as usize].push_back(cx.waker().clone());
+            register(&mut state.stream_opened[dir as usize], cx.waker());
             Poll::Pending
         }
     }
@@ -902,56 +963,137 @@ impl Connection {
 
 impl PartialEq for Connection {
     fn eq(&self, other: &Self) -> bool {
-        Shared::ptr_eq(&self.0, &other.0)
+        Shared::ptr_eq(&self.0.0, &other.0.0)
     }
 }
 
 impl Eq for Connection {}
 
-impl Drop for Connection {
-    fn drop(&mut self) {
-        implicit_close(&self.0)
-    }
-}
-
-struct Timer {
-    deadline: Option<Instant>,
-    fut: Fuse<LocalBoxFuture<'static, ()>>,
-}
+struct Timer(Option<(Instant, Sleep)>);
 
 impl Timer {
     fn new() -> Self {
+        Self(None)
+    }
+
+    fn drive(&mut self, conn: &mut quinn_proto::Connection, cx: &mut Context<'_>) -> bool {
+        let Some(deadline) = conn.poll_timeout() else {
+            self.0 = None;
+            return false;
+        };
+
+        let now = crate::now();
+        if now >= deadline {
+            conn.handle_timeout(now);
+            self.0 = None;
+            return true;
+        }
+
+        if matches!(&self.0, Some((cached, _)) if *cached != deadline) {
+            self.0 = None;
+        }
+        let (_, sleep) = self
+            .0
+            .get_or_insert_with(|| (deadline, sleep_until(deadline)));
+        if Pin::new(sleep).poll(cx).is_pending() {
+            return false;
+        }
+
+        conn.handle_timeout(crate::now());
+        self.0 = None;
+        true
+    }
+}
+
+struct InFlight<'a> {
+    segments: usize,
+    fut: LocalBoxFuture<'a, Vec<u8>>,
+}
+
+struct Transmitter<'a> {
+    spare: Option<Vec<u8>>,
+    in_flight: VecDeque<InFlight<'a>>,
+    in_flight_segments: usize,
+}
+
+impl<'a> Transmitter<'a> {
+    fn new() -> Self {
         Self {
-            deadline: None,
-            fut: Fuse::terminated(),
+            spare: None,
+            in_flight: VecDeque::new(),
+            in_flight_segments: 0,
         }
     }
 
-    fn reset(&mut self, deadline: Option<Instant>) {
-        if let Some(deadline) = deadline {
-            if self.deadline.is_none() || self.deadline != Some(deadline) {
-                self.fut = compio_runtime::time::sleep_until(deadline)
-                    .boxed_local()
-                    .fuse();
+    fn is_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    fn drive(
+        &mut self,
+        socket: &'a Socket,
+        conn: &mut quinn_proto::Connection,
+        cx: &mut Context<'_>,
+    ) -> bool {
+        const MAX_UDP_PAYLOAD: usize = 65507;
+        // Same as quinn.
+        const MAX_TRANSMIT_DATAGRAMS: usize = 20;
+
+        // Drops empty buffers and ones `Vec` doubled after an MTU rise.
+        fn reuse(spare: &mut Option<Vec<u8>>, buf: Vec<u8>) {
+            if (1..=MAX_UDP_PAYLOAD).contains(&buf.capacity()) {
+                spare.get_or_insert(buf);
             }
-        } else {
-            self.fut = Fuse::terminated();
         }
-        self.deadline = deadline;
-    }
-}
 
-impl Future for Timer {
-    type Output = ();
+        let spare = &mut self.spare;
+        let in_flight_segments = &mut self.in_flight_segments;
+        self.in_flight
+            .retain_mut(|tx| match tx.fut.as_mut().poll(cx) {
+                Poll::Ready(buf) => {
+                    *in_flight_segments -= tx.segments;
+                    reuse(spare, buf);
+                    false
+                }
+                Poll::Pending => true,
+            });
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.fut.poll_unpin(cx)
-    }
-}
+        // Larger GSO batches than the max UDP payload over IPv4 fail with
+        // `EMSGSIZE`.
+        let max_datagrams = socket
+            .max_gso_segments()
+            .min(MAX_UDP_PAYLOAD / conn.current_mtu() as usize)
+            .max(1);
 
-impl FusedFuture for Timer {
-    fn is_terminated(&self) -> bool {
-        self.fut.is_terminated()
+        let mut sent_segments = 0;
+        // The close must not wait: the next timer may drain the connection.
+        while (self.in_flight_segments < MAX_TRANSMIT_DATAGRAMS
+            && sent_segments < MAX_TRANSMIT_DATAGRAMS)
+            || conn.is_closed()
+        {
+            let mut buf = self.spare.take().unwrap_or_default();
+            buf.clear();
+            let Some(transmit) = conn.poll_transmit(crate::now(), max_datagrams, &mut buf) else {
+                reuse(&mut self.spare, buf);
+                return false;
+            };
+
+            let segments = match transmit.segment_size {
+                Some(size) => transmit.size.div_ceil(size),
+                None => 1,
+            };
+            sent_segments += segments;
+
+            let mut fut = Box::pin(async move { socket.send(buf, &transmit).await });
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(buf) => reuse(&mut self.spare, buf),
+                Poll::Pending => {
+                    self.in_flight_segments += segments;
+                    self.in_flight.push_back(InFlight { segments, fut });
+                }
+            }
+        }
+        self.in_flight.is_empty()
     }
 }
 
@@ -1070,6 +1212,9 @@ pub(crate) mod h3_impl {
                 ApplicationClosed(e) => Self::ApplicationClose {
                     error_code: e.error_code.into_inner(),
                 },
+                ConnectionClosed(e) => Self::ConnectionClosed {
+                    error_code: e.error_code.into(),
+                },
                 TimedOut => Self::Timeout,
 
                 e => Self::Undefined(Arc::new(e)),
@@ -1141,7 +1286,7 @@ pub(crate) mod h3_impl {
     }
 
     impl<B> BidiStream<B> {
-        pub(crate) fn new(conn: Shared<ConnectionInner>, stream: StreamId, is_0rtt: bool) -> Self {
+        pub(crate) fn new(conn: ConnectionRef, stream: StreamId, is_0rtt: bool) -> Self {
             Self {
                 send: SendStream::new(conn.clone(), stream, is_0rtt),
                 recv: RecvStream::new(conn, stream, is_0rtt),
@@ -1218,6 +1363,12 @@ pub(crate) mod h3_impl {
             buf: &mut D,
         ) -> Poll<Result<usize, StreamErrorIncoming>> {
             self.send.poll_send(cx, buf)
+        }
+    }
+
+    impl<B> quic::Is0rtt for BidiStream<B> {
+        fn is_0rtt(&self) -> bool {
+            self.recv.is_0rtt()
         }
     }
 

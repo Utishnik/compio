@@ -1,10 +1,13 @@
 use std::{
     collections::BTreeMap,
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use compio_log::{debug, instrument};
+
+use super::{Clock, Instant, Timer};
+use crate::ContextExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TimerKey {
@@ -16,24 +19,25 @@ pub(crate) struct TimerKey {
 pub(crate) struct TimerRuntime {
     generation: u64,
     wheel: BTreeMap<TimerKey, Option<Waker>>,
+    timer: Timer,
 }
 
 impl TimerRuntime {
-    pub fn new() -> Self {
+    pub fn new(timer: Timer) -> Self {
         Self {
             generation: 0,
             wheel: BTreeMap::default(),
+            timer,
         }
     }
 
-    /// Return true if the timer has completed.
-    pub fn is_completed(&self, key: &TimerKey) -> bool {
-        !self.wheel.contains_key(key)
+    pub fn now(&self) -> Instant {
+        Instant::from_std(self.timer.now())
     }
 
     /// Insert a new timer. If the deadline is in the past, return `None`.
     pub fn insert(&mut self, deadline: Instant) -> Option<TimerKey> {
-        if deadline <= Instant::now() {
+        if deadline <= self.now() {
             return None;
         }
         let key = TimerKey {
@@ -50,23 +54,6 @@ impl TimerRuntime {
         Some(key)
     }
 
-    /// Update the waker for a timer.
-    pub fn update_waker(&mut self, key: &TimerKey, waker: &Waker) {
-        // Only set the waker if the timer is not completed
-        let Some(w) = self.wheel.get_mut(key) else {
-            return;
-        };
-
-        // If there's already a waker set, check for duplication
-        if let Some(w) = w
-            && waker.will_wake(w)
-        {
-            return;
-        }
-
-        *w = Some(waker.clone())
-    }
-
     /// Cancel a timer.
     pub fn cancel(&mut self, key: &TimerKey) {
         self.wheel.remove(key);
@@ -75,7 +62,7 @@ impl TimerRuntime {
     /// Get the minimum timeout duration for the next poll.
     pub fn min_timeout(&self) -> Option<Duration> {
         self.wheel.first_key_value().map(|(key, _)| {
-            let now = Instant::now();
+            let now = self.now();
             key.deadline.saturating_duration_since(now)
         })
     }
@@ -86,7 +73,7 @@ impl TimerRuntime {
             return;
         }
 
-        let now = Instant::now();
+        let now = self.now();
         let due = ..=TimerKey {
             deadline: now,
             generation: u64::MAX,
@@ -102,13 +89,18 @@ impl TimerRuntime {
 
     pub fn poll_timer(&mut self, cx: &mut Context<'_>, key: &TimerKey) -> Poll<()> {
         instrument!(compio_log::Level::DEBUG, "poll_timer", ?cx, ?key);
-        if self.is_completed(key) {
+        let Some(slot) = self.wheel.get_mut(key) else {
             debug!("ready");
-            Poll::Ready(())
-        } else {
-            debug!("pending");
-            self.update_waker(key, cx.waker());
-            Poll::Pending
+            return Poll::Ready(());
+        };
+
+        debug!("pending");
+        // Timers only need the wake target, not I/O submission metadata.
+        let waker = cx.get_waker();
+        match slot {
+            Some(current) => current.clone_from(waker),
+            None => *slot = Some(waker.clone()),
         }
+        Poll::Pending
     }
 }

@@ -15,6 +15,7 @@ members = [
     "compio-runtime",
     "compio-executor",
     "compio-signal",
+    "compio-task",
     "compio-term",
     "compio-tls",
     "compio-ws",
@@ -28,24 +29,25 @@ license = "MIT"
 repository = "https://github.com/compio-rs/compio"
 
 [workspace.dependencies]
-compio = { path = "./compio", version = "0.20.0-beta.1" }
+compio = { path = "./compio", version = "0.20.0-beta.2" }
 compio-actor = { path = "./compio-actor", version = "0.2.0-beta.1" }
-compio-buf = { path = "./compio-buf", version = "0.9.0-beta.1" }
-compio-driver = { path = "./compio-driver", version = "0.13.0-beta.1", default-features = false }
-compio-runtime = { path = "./compio-runtime", version = "0.13.0-beta.1" }
-compio-executor = { path = "./compio-executor", version = "0.2.0-beta.1" }
+compio-buf = { path = "./compio-buf", version = "0.9.0-beta.2" }
+compio-driver = { path = "./compio-driver", version = "0.13.0-beta.2", default-features = false }
+compio-runtime = { path = "./compio-runtime", version = "0.13.0-beta.2" }
+compio-executor = { path = "./compio-executor", version = "0.2.0-beta.2" }
 compio-macros = { path = "./compio-macros", version = "0.2.2" }
-compio-fs = { path = "./compio-fs", version = "0.13.0-beta.1" }
-compio-io = { path = "./compio-io", version = "0.11.0-beta.1" }
-compio-net = { path = "./compio-net", version = "0.13.0-beta.1" }
+compio-fs = { path = "./compio-fs", version = "0.13.0-beta.2" }
+compio-io = { path = "./compio-io", version = "0.11.0-beta.2" }
+compio-net = { path = "./compio-net", version = "0.13.0-beta.2" }
 compio-signal = { path = "./compio-signal", version = "0.10.1" }
-compio-term = { path = "./compio-term", version = "0.1.0" }
-compio-dispatcher = { path = "./compio-dispatcher", version = "0.12.0-beta.1" }
+compio-task = { path = "./compio-task", version = "0.1.0-beta.1" }
+compio-term = { path = "./compio-term", version = "0.1.1" }
+compio-dispatcher = { path = "./compio-dispatcher", version = "0.12.0-beta.2" }
 compio-log = { path = "./compio-log", version = "0.3.0-beta.1" }
-compio-tls = { path = "./compio-tls", version = "0.11.0-beta.1", default-features = false }
+compio-tls = { path = "./compio-tls", version = "0.11.0-beta.2", default-features = false }
 compio-process = { path = "./compio-process", version = "0.10.0-beta.1" }
-compio-quic = { path = "./compio-quic", version = "0.9.0-beta.1", default-features = false }
-compio-ws = { path = "./compio-ws", version = "0.5.0-beta.1", default-features = false }
+compio-quic = { path = "./compio-quic", version = "0.9.0-beta.2", default-features = false }
+compio-ws = { path = "./compio-ws", version = "0.5.0-beta.2", default-features = false }
 compio-compat = { path = "./compio-compat", version = "0.2.0-beta.1" }
 
 async-io = "2.6.0"
@@ -74,7 +76,7 @@ once_cell = "1.18.0"
 paste = { package = "pastey", version = "0.2.1" }
 pin-project-lite = "0.2.16"
 rand = "0.10.0"
-rcgen = "0.14.1"
+rcgen = { version = "0.14.1", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23.1", default-features = false }
 rustls-platform-verifier = "0.7.0"
 rustls-native-certs = "0.8.0"
@@ -87,11 +89,11 @@ tracing = { version = "0.1.41", default-features = false, features = ["std"] }
 tracing-subscriber = "0.3.18"
 webpki-roots = "1.0.0"
 widestring = "1.0.2"
-windows-sys = "0.61.0"
+windows-sys = "0.101.0"
 thiserror = "2.0.3"
 smallvec = "1.13.2"
 synchrony = "0.1.8"
-thin-cell = "0.2.1"
+thin-cell = "0.2.2"
 slotmap = "1.1.1"
 rustix = "1.1.4"
 

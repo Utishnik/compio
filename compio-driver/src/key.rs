@@ -54,25 +54,34 @@ impl<C: ?Sized> RawOp<C> {
             w.wake_by_ref();
         }
     }
-}
 
-#[cfg(io_uring)]
-impl<C: crate::Carry + ?Sized> RawOp<C> {
-    pub fn create_entry<const FALLBACK: bool>(&mut self) -> crate::OpEntry {
-        if FALLBACK {
-            self.carrier.create_entry_fallback().with_extra(&self.extra)
-        } else {
-            self.carrier.create_entry().with_extra(&self.extra)
-        }
+    /// Borrow `extra` and `carrier` at the same time.
+    #[cfg(io_uring)]
+    pub fn extra_and_carrier_mut(&mut self) -> (&Extra, &mut C) {
+        (&self.extra, &mut self.carrier)
     }
 }
 
-#[cfg(windows)]
-impl<C: crate::Carry + ?Sized> RawOp<C> {
+impl<C: Carry + ?Sized> RawOp<C> {
+    /// Transfer result resources even when no future will receive them.
+    pub(crate) fn apply_result(&mut self, res: &io::Result<usize>) {
+        // SAFETY: The driver delivers the result to the op that produced it.
+        unsafe { Carry::set_result(&mut self.carrier, res, &self.extra) };
+    }
+
+    /// Complete the op and wake up the future if a waker is set.
+    pub(crate) fn set_result(&mut self, res: io::Result<usize>) {
+        self.apply_result(&res);
+        if let PushEntry::Pending(Some(w)) = mem::replace(&mut self.result, PushEntry::Ready(res)) {
+            w.wake();
+        }
+    }
+
     /// Call [`OpCode::operate`] and assume that it is not an overlapped op,
     /// which means it never returns [`Poll::Pending`].
     ///
     /// [`Poll::Pending`]: std::task::Poll::Pending
+    #[cfg(windows)]
     pub fn operate_blocking(&mut self) -> io::Result<usize> {
         use std::{panic::AssertUnwindSafe, task::Poll};
 
@@ -305,20 +314,6 @@ impl ErasedKey {
         ThinCell::count(&self.inner) == 1
     }
 
-    /// Complete the op and wake up the future if a waker is set.
-    pub(crate) fn set_result(&self, res: io::Result<usize>) {
-        let mut this = self.borrow();
-        {
-            let RawOp { extra, carrier, .. } = &mut *this;
-            unsafe { crate::sys::Carry::set_result(carrier, &res, extra) };
-        }
-        if let PushEntry::Pending(Some(w)) =
-            std::mem::replace(&mut this.result, PushEntry::Ready(res))
-        {
-            w.wake();
-        }
-    }
-
     /// Swap the inner [`Extra`] with the provided one, returning the previous
     /// value.
     pub(crate) fn swap_extra(&self, extra: Extra) -> Extra {
@@ -381,6 +376,10 @@ impl Debug for ErasedKey {
 }
 
 impl WeakKey {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.inner.strong_count() != 0
+    }
+
     pub(crate) fn upgrade(&self) -> Option<ErasedKey> {
         Some(ErasedKey {
             inner: self.inner.upgrade()?,

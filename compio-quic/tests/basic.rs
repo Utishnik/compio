@@ -27,16 +27,18 @@ async fn handshake_timeout() {
     let mut client_config = ClientBuilder::new_with_no_server_verification().build();
     client_config.transport_config(Arc::new(transport_config));
 
-    let start = Instant::now();
-    match endpoint
+    let connecting = endpoint
         .connect(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
             "localhost",
             Some(client_config),
         )
-        .unwrap()
-        .await
-    {
+        .unwrap();
+
+    // The idle timer starts on first transmit, after synchronous TLS key
+    // generation.
+    let start = Instant::now();
+    match connecting.await {
         Err(ConnectionError::TimedOut) => {}
         Err(e) => panic!("unexpected error: {e:?}"),
         Ok(_) => panic!("unexpected success"),
@@ -109,6 +111,37 @@ async fn read_after_close() {
                 .unwrap();
             let mut recv = conn.accept_uni().await.unwrap();
             let (_, buf) = recv.read_to_end(vec![]).await.unwrap();
+            assert_eq!(buf, MSG);
+        },
+    );
+
+    endpoint.shutdown().await.unwrap();
+}
+
+#[compio_macros::test]
+async fn read_to_end_into_short_capacity() {
+    let _guard = subscribe();
+
+    let endpoint = endpoint().await;
+
+    const MSG: &[u8] = b"longer than the capacity";
+
+    join!(
+        async {
+            let conn = endpoint.wait_incoming().await.unwrap().await.unwrap();
+            let mut s = conn.open_uni().unwrap();
+            s.write_all(MSG).await.unwrap();
+            s.finish().unwrap();
+            let _ = s.stopped().await;
+        },
+        async {
+            let conn = endpoint
+                .connect(endpoint.local_addr().unwrap(), "localhost", None)
+                .unwrap()
+                .await
+                .unwrap();
+            let mut recv = conn.accept_uni().await.unwrap();
+            let (_, buf) = recv.read_to_end(Vec::with_capacity(10)).await.unwrap();
             assert_eq!(buf, MSG);
         },
     );
@@ -196,14 +229,11 @@ async fn zero_rtt() {
     join!(
         async {
             for _ in 0..2 {
-                let conn = endpoint
-                    .wait_incoming()
-                    .await
-                    .unwrap()
-                    .accept()
-                    .unwrap()
-                    .into_0rtt()
-                    .unwrap();
+                let mut connecting = endpoint.wait_incoming().await.unwrap().accept().unwrap();
+                // The ClientHello can span multiple packets. Wait for the
+                // client's stream limits before opening a 0.5-RTT stream.
+                connecting.handshake_data().await.unwrap();
+                let conn = connecting.into_0rtt().unwrap();
                 join!(
                     async {
                         while let Ok(mut recv) = conn.accept_uni().await {

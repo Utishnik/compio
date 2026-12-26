@@ -1,18 +1,12 @@
 use std::{
-    error::Error,
-    fmt::Display,
-    io,
     marker::PhantomData,
-    mem::ManuallyDrop,
-    panic::resume_unwind,
     pin::Pin,
-    ptr,
     task::{Context, Poll},
 };
 
 use compio_log::{instrument, trace};
 
-use crate::{Panic, task::Task};
+use crate::{JoinError, task::Task};
 
 /// A handle that awaits the result of a task.
 ///
@@ -50,8 +44,10 @@ impl<T> JoinHandle<T> {
     }
 
     /// Detach the task to let it run in the background.
-    pub fn detach(self) {
-        unsafe { ptr::drop_in_place(&raw mut ManuallyDrop::new(self).task) };
+    pub fn detach(mut self) {
+        if let Some(task) = self.task.take() {
+            task.detach();
+        }
     }
 
     /// Returns true if this JoinHandle has been finalized, either because
@@ -60,65 +56,6 @@ impl<T> JoinHandle<T> {
         match &self.task {
             Some(task) => task.is_finished(),
             None => true,
-        }
-    }
-}
-
-/// Task failed to execute to completion.
-#[derive(Debug)]
-pub enum JoinError {
-    /// The task was cancelled.
-    Cancelled,
-    /// The task panicked.
-    Panicked(Panic),
-}
-
-/// Trait to resume unwind from a [`JoinError`].
-pub trait ResumeUnwind {
-    /// The output type.
-    type Output;
-
-    /// Resume the panic if the task panicked.
-    fn resume_unwind(self) -> Self::Output;
-}
-
-impl<T> ResumeUnwind for Result<T, JoinError> {
-    type Output = Option<T>;
-
-    fn resume_unwind(self) -> Self::Output {
-        match self {
-            Ok(res) => Some(res),
-            Err(JoinError::Cancelled) => None,
-            Err(JoinError::Panicked(e)) => resume_unwind(e),
-        }
-    }
-}
-
-impl JoinError {
-    /// Resume unwind if the task panicked, otherwise do nothing.
-    pub fn resume_unwind(self) {
-        if let JoinError::Panicked(e) = self {
-            resume_unwind(e)
-        }
-    }
-}
-
-impl Display for JoinError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            JoinError::Cancelled => write!(f, "Task was cancelled"),
-            JoinError::Panicked(_) => write!(f, "Task has panicked"),
-        }
-    }
-}
-
-impl Error for JoinError {}
-
-impl From<JoinError> for io::Error {
-    fn from(e: JoinError) -> Self {
-        match e {
-            JoinError::Cancelled => io::Error::other("Task was cancelled"),
-            JoinError::Panicked(_) => io::Error::other("Task has panicked"),
         }
     }
 }
@@ -134,6 +71,10 @@ impl<T> Future for JoinHandle<T> {
         unsafe { task.poll(cx) }.map(|res| {
             trace!("Poll ready");
 
+            if res.is_none() {
+                // Cancellation can race with a final poll that returns Ready.
+                self.task.as_ref().unwrap().detach();
+            }
             self.task = None;
 
             match res {

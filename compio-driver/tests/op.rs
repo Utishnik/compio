@@ -149,6 +149,26 @@ fn push_and_wait_multi<O: OpCode + 'static>(
     })
 }
 
+#[cfg(windows)]
+#[test]
+fn poll_dequeues_at_most_sixteen_completions() {
+    for timeout in [Some(Duration::ZERO), Some(Duration::from_millis(1)), None] {
+        for (count, expected) in [(16, Err(io::ErrorKind::TimedOut)), (17, Ok(()))] {
+            let mut driver = Proactor::new().unwrap();
+            let waker = driver.waker();
+            for _ in 0..count {
+                waker.wake_by_ref();
+                // Clear the wake flag so consecutive wakes do not coalesce.
+                driver.flush();
+            }
+
+            driver.poll(timeout).unwrap();
+            let next = driver.poll(Some(Duration::ZERO)).map_err(|e| e.kind());
+            assert_eq!(next, expected, "{count} completions, timeout {timeout:?}");
+        }
+    }
+}
+
 #[test]
 fn timeout() {
     let mut driver = Proactor::new().unwrap();
@@ -178,7 +198,10 @@ fn register_multiple() {
         }
     }
 
-    driver.poll(None).unwrap();
+    // IOCP posts no completion if every read succeeded synchronously.
+    if !keys.is_empty() {
+        driver.poll(None).unwrap();
+    }
 
     // Cancel the entries to drop the ops, and decrease the ref count of fd.
     for key in keys {
@@ -239,6 +262,7 @@ fn cancel_token() {
     let token2 = token.clone();
     let token3 = token.clone();
 
+    assert!(token.is_alive());
     assert!(driver.cancel_token(token));
     assert!(!driver.cancel_token(token2));
 
@@ -251,6 +275,7 @@ fn cancel_token() {
     };
 
     assert!(res.0.is_err());
+    assert!(!token3.is_alive());
     assert!(!driver.cancel_token(token3));
 }
 
@@ -389,6 +414,39 @@ fn recv_multi() {
     let stream = stream.try_unwrap().unwrap();
     let op = CloseSocket::new(stream.into_inner().into());
     push_and_wait(&mut driver, op).unwrap();
+}
+
+#[cfg(polling)]
+#[test]
+fn polling_multishot_datagrams() {
+    use std::net::UdpSocket;
+
+    use compio_driver::{
+        DriverType,
+        op::{RecvFromMulti, RecvMsgMulti},
+    };
+
+    let mut driver = Proactor::builder()
+        .driver_type(DriverType::Poll)
+        .build()
+        .unwrap();
+    let pool = driver.buffer_pool().unwrap();
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.connect(rx.local_addr().unwrap()).unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let rx = SharedFd::new(AsyncSocket(rx));
+    driver.attach(rx.as_raw_fd()).unwrap();
+
+    tx.send(b"first").unwrap();
+    let op = RecvFromMulti::new(rx.clone(), &pool, RecvFlags::empty()).unwrap();
+    let (_, op) = push_and_wait(&mut driver, op).unwrap();
+    assert_eq!(op.take_buffer().unwrap().data(), b"first");
+
+    tx.send(b"second").unwrap();
+    let op = RecvMsgMulti::new(rx, &pool, 64, RecvFlags::empty()).unwrap();
+    let (_, op) = push_and_wait(&mut driver, op).unwrap();
+    assert_eq!(op.take_buffer().unwrap().data(), b"second");
 }
 
 #[cfg(unix)]

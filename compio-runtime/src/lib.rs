@@ -40,15 +40,15 @@ use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::Rc,
+    sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
 
-use compio_buf::{BufResult, IntoInner};
-use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd, op::Asyncify};
-pub use compio_driver::{BufferPool, ErrorExt};
+use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd};
+pub use compio_driver::{BufferPool, ErrorExt, FixedBuf, FixedPool, FixedPoolBuilder, FixedRef};
+pub use compio_executor::{Clock, JoinError, JoinHandle, ResumeUnwind, SpawnMeta, Timer, console};
 use compio_executor::{Executor, ExecutorConfig};
-pub use compio_executor::{JoinError, JoinHandle, ResumeUnwind, SpawnMeta, console};
 use compio_log::{debug, instrument};
 
 use crate::affinity::bind_to_cpu_set;
@@ -68,16 +68,49 @@ fn not_in_compio_runtime() -> ! {
 /// It is a thread-local runtime, meaning it cannot be sent to other threads.
 #[derive(Clone)]
 pub struct Runtime {
-    executor: Rc<Executor>,
+    scheduler: Rc<Scheduler>,
     driver: Rc<RefCell<Proactor>>,
     #[cfg(feature = "time")]
     timer_runtime: Rc<RefCell<TimerRuntime>>,
 }
 
+struct Scheduler {
+    executor: Executor,
+    deferred: RefCell<Vec<Waker>>,
+}
+
+impl Scheduler {
+    fn wake_deferred(&self) {
+        let mut wakers = {
+            let mut deferred = self.deferred.borrow_mut();
+            if deferred.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *deferred)
+        };
+
+        // A waker may reenter the runtime. Leave any newly deferred wakes
+        // queued for the next driver poll.
+        for waker in wakers.drain(..) {
+            waker.wake();
+        }
+
+        let mut deferred = self.deferred.borrow_mut();
+        if deferred.capacity() == 0 {
+            *deferred = wakers;
+        }
+    }
+
+    fn clear(&self) {
+        self.executor.clear();
+        drop(self.deferred.take());
+    }
+}
+
 impl Debug for Runtime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Runtime");
-        s.field("executor", &self.executor);
+        s.field("executor", &self.scheduler.executor);
         s.field("driver", &"...");
         #[cfg(feature = "time")]
         s.field("timer_runtime", &"...");
@@ -159,7 +192,7 @@ impl Runtime {
     ///
     /// The return value indicates whether there are still tasks in the queue.
     pub fn run(&self) -> bool {
-        self.executor.tick()
+        self.scheduler.executor.tick()
     }
 
     /// Low level API to control the runtime.
@@ -207,7 +240,7 @@ impl Runtime {
             Err(payload) => {
                 // Pending tasks must be cleared after the active unwind has
                 // ended so their futures can be dropped safely.
-                self.enter(|| self.executor.clear());
+                self.enter(|| self.scheduler.clear());
                 resume_unwind(payload)
             }
         }
@@ -237,7 +270,7 @@ impl Runtime {
         future: F,
         meta: SpawnMeta,
     ) -> JoinHandle<F::Output> {
-        self.executor.spawn_at(future, meta)
+        self.scheduler.executor.spawn_at(future, meta)
     }
 
     /// Returns the number of alive tasks in the runtime.
@@ -255,7 +288,7 @@ impl Runtime {
     /// [`spawn_blocking`]: Self::spawn_blocking
     /// [`block_on`]: Self::block_on
     pub fn num_alive_tasks(&self) -> usize {
-        self.executor.num_alive_tasks()
+        self.scheduler.executor.num_alive_tasks()
     }
 
     /// Spawns a blocking task in the driver's thread pool, returning a handle
@@ -263,13 +296,12 @@ impl Runtime {
     ///
     /// This thread pool is limited, and is also used by the driver for
     /// operations that don't have native asynchronous support. See
-    /// [`ProactorBuilder::thread_pool_limit`]. If all the threads are busy
-    /// when the task is submitted, the runtime thread blocks until one is
-    /// available.
+    /// [`ProactorBuilder::thread_pool_limit`]. If all threads are busy, the
+    /// task is queued without waiting for a worker to become available.
     ///
-    /// The task can be cancelled by dropping the returned [`JoinHandle`], but
-    /// the execution won't be interrupted if already started. In that case,
-    /// it runs to completion and the result is discarded.
+    /// Dropping the returned [`JoinHandle`] cancels the task if it has not
+    /// reached the pool. Once queued, it can still run to completion even if
+    /// it had not started when the handle was dropped. Its result is discarded.
     #[track_caller]
     pub fn spawn_blocking<T: Send + 'static>(
         &self,
@@ -289,19 +321,19 @@ impl Runtime {
         f: impl (FnOnce() -> T) + Send + 'static,
         meta: SpawnMeta,
     ) -> JoinHandle<T> {
-        use futures_util::FutureExt;
-
         // The closure is what the console reports as the blocking task, so the
         // future waiting for it below is not reported at all.
         let f = console::instrument_blocking(meta, f);
-        let op = Asyncify::new(move || {
-            // TODO: Refactor blocking pool and handle panic within worker and
-            // propagate it back
-            let res = f();
-            BufResult(Ok(0), res)
-        });
-        let submit = self.submit(op);
-        self.spawn_at(submit.map(|res| res.1.into_inner()), SpawnMeta::untracked())
+        let driver = self.driver.clone();
+        self.spawn_at(
+            async move {
+                let task = driver.borrow().dispatch_blocking(f);
+                task.await
+                    .resume_unwind()
+                    .expect("the pool runs every queued task")
+            },
+            SpawnMeta::untracked(),
+        )
     }
 
     /// Attach a raw file descriptor/handle/socket to the runtime.
@@ -336,7 +368,12 @@ impl Runtime {
     /// Low level API to control the runtime.
     ///
     /// Get the timeout value to be passed to [`Proactor::poll`].
+    ///
+    /// Returns zero if a wake is deferred until the next driver poll.
     pub fn current_timeout(&self) -> Option<Duration> {
+        if !self.scheduler.deferred.borrow().is_empty() {
+            return Some(Duration::ZERO);
+        }
         #[cfg(not(feature = "time"))]
         let timeout = None;
         #[cfg(feature = "time")]
@@ -358,11 +395,18 @@ impl Runtime {
     /// Low level API to control the runtime.
     ///
     /// Poll the inner proactor with a custom timeout.
+    ///
+    /// This does not block if a wake is deferred until the next driver poll.
     pub fn poll_with(&self, timeout: Option<Duration>) {
         instrument!(compio_log::Level::DEBUG, "poll_with");
 
-        let mut driver = self.driver.borrow_mut();
-        match driver.poll(timeout) {
+        let timeout =
+            if timeout != Some(Duration::ZERO) && !self.scheduler.deferred.borrow().is_empty() {
+                Some(Duration::ZERO)
+            } else {
+                timeout
+            };
+        match self.driver.borrow_mut().poll(timeout) {
             Ok(()) => {}
             Err(e) => match e.kind() {
                 io::ErrorKind::TimedOut | io::ErrorKind::Interrupted => {
@@ -373,6 +417,7 @@ impl Runtime {
         }
         #[cfg(feature = "time")]
         self.timer_runtime.borrow_mut().wake();
+        self.scheduler.wake_deferred();
     }
 
     /// Get buffer pool of the runtime.
@@ -381,6 +426,61 @@ impl Runtime {
     /// and future access to the pool will be cheap and infallible.
     pub fn buffer_pool(&self) -> io::Result<BufferPool> {
         self.driver.borrow_mut().buffer_pool()
+    }
+
+    /// Transfer a fixed buffer pool to this runtime until shutdown.
+    ///
+    /// io_uring registers the buffers with the kernel. Other drivers use
+    /// ordinary I/O. If a pool was already registered or configured with
+    /// [`RuntimeBuilder::fixed_pool`], this returns
+    /// [`io::ErrorKind::ResourceBusy`]. On failure the supplied pool is
+    /// dropped.
+    pub fn register_pool(&self, pool: FixedPool) -> io::Result<()> {
+        self.driver.borrow_mut().register_pool(pool)
+    }
+
+    /// Take an empty buffer from this runtime's fixed pool without waiting.
+    ///
+    /// Returns `Ok(None)` if all buffers are in use. Use [`Self::fixed_buf`]
+    /// to wait for one instead.
+    ///
+    /// Configure a pool with [`RuntimeBuilder::fixed_pool`] or register one
+    /// with [`Self::register_pool`]. The first call initializes a pool
+    /// configured on the builder.
+    ///
+    /// Fixed I/O must run on this runtime. Dropping the buffer or its last
+    /// owned view returns the slot to the pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::NotFound`] if no pool was configured or
+    /// registered. The first call can also fail to allocate or register the
+    /// pool.
+    pub fn try_fixed_buf(&self) -> io::Result<Option<FixedRef>> {
+        self.driver.borrow_mut().try_fixed_buf()
+    }
+
+    /// Take an empty fixed buffer, waiting if all buffers are in use.
+    ///
+    /// Like [`Self::try_fixed_buf`], this initializes a configured pool on
+    /// first use. The future does not keep the runtime alive or reserve a
+    /// buffer before it is polled. Dropping a pending future cancels the wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::NotFound`] if no pool was configured or
+    /// registered, or the pool shuts down while waiting. Allocation and
+    /// registration errors are returned without waiting.
+    pub fn fixed_buf(&self) -> FixedBufFuture {
+        FixedBufFuture::new(&self.driver)
+    }
+
+    /// Enable a disabled io-uring instance after registering resources and
+    /// before calling [`block_on`](Self::block_on).
+    ///
+    /// See [`ProactorBuilder::r_disabled`] and [`Proactor::enable_rings`].
+    pub fn enable_rings(&self) -> io::Result<()> {
+        self.driver.borrow_mut().enable_rings()
     }
 
     /// Register file descriptors for fixed-file operations.
@@ -430,13 +530,11 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         // this is not the last runtime reference, no need to clear
-        if Rc::strong_count(&self.executor) > 1 {
+        if Rc::strong_count(&self.scheduler) > 1 {
             return;
         }
 
-        self.enter(|| {
-            self.executor.clear();
-        })
+        self.enter(|| self.scheduler.clear());
     }
 }
 
@@ -465,8 +563,7 @@ impl criterion::async_executor::AsyncExecutor for &Runtime {
 pub struct RuntimeBuilder {
     proactor_builder: ProactorBuilder,
     thread_affinity: HashSet<usize>,
-    local_queue_size: usize,
-    event_interval: u32,
+    executor_config: ExecutorConfig,
 }
 
 impl Default for RuntimeBuilder {
@@ -480,9 +577,8 @@ impl RuntimeBuilder {
     pub fn new() -> Self {
         Self {
             proactor_builder: ProactorBuilder::new(),
-            event_interval: 61,
-            local_queue_size: 64,
             thread_affinity: HashSet::new(),
+            executor_config: ExecutorConfig::default(),
         }
     }
 
@@ -492,18 +588,43 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Configure a separate fixed buffer pool for each runtime built here.
+    ///
+    /// Allocation and registration wait until the first call to
+    /// [`Runtime::fixed_buf`] or [`Runtime::try_fixed_buf`].
+    /// This configures the underlying [`ProactorBuilder`], so call it after
+    /// [`Self::with_proactor`] if using both. By default there is no fixed
+    /// pool.
+    pub fn fixed_pool(&mut self, builder: &FixedPoolBuilder) -> &mut Self {
+        self.proactor_builder.fixed_pool(builder);
+        self
+    }
+
     /// Sets the thread affinity for the runtime.
     pub fn thread_affinity(&mut self, cpus: HashSet<usize>) -> &mut Self {
         self.thread_affinity = cpus;
         self
     }
 
-    /// Sets the number of scheduler ticks after which the scheduler will poll
-    /// for external events (timers, I/O, and so on).
+    /// Sets the maximum number of task polls between checks for I/O and timers.
     ///
-    /// A scheduler “tick” roughly corresponds to one poll invocation on a task.
-    pub fn event_interval(&mut self, val: usize) -> &mut Self {
-        self.event_interval = val as _;
+    /// Defaults to 61. This limit also applies when a
+    /// [`tick_interval`](Self::tick_interval) is set.
+    pub fn max_polls_per_tick(&mut self, max: u32) -> &mut Self {
+        self.executor_config.max_polls_per_tick = max;
+        self
+    }
+
+    /// Sets a target for the time spent polling tasks per scheduler tick.
+    ///
+    /// By default the poll limit is fixed. Setting a target starts the first
+    /// tick at one poll. The scheduler then adjusts the limit up to
+    /// [`max_polls_per_tick`](Self::max_polls_per_tick) using the runtime's
+    /// [clock](Self::clock).
+    ///
+    /// A zero target limits ticks to one poll.
+    pub fn tick_interval(&mut self, target: Duration) -> &mut Self {
+        self.executor_config.tick_interval = Some(target);
         self
     }
 
@@ -512,7 +633,17 @@ impl RuntimeBuilder {
     ///
     /// This is dynamically resized to avoid blocking.
     pub fn local_queue_size(&mut self, val: usize) -> &mut Self {
-        self.local_queue_size = val;
+        self.executor_config.local_queue_size = val;
+        self
+    }
+
+    /// Sets the [`Clock`] for adaptive scheduling and, with the `time` feature,
+    /// timers. Defaults to [`Timer::System`].
+    ///
+    /// If the clock is paused, ticks consume no measured time and the poll
+    /// limit can grow to [`max_polls_per_tick`](Self::max_polls_per_tick).
+    pub fn clock(&mut self, clock: Arc<dyn Clock>) -> &mut Self {
+        self.executor_config.timer = Timer::Custom(clock);
         self
     }
 
@@ -521,8 +652,7 @@ impl RuntimeBuilder {
         let RuntimeBuilder {
             proactor_builder,
             thread_affinity,
-            local_queue_size,
-            event_interval,
+            executor_config,
         } = self;
 
         if !thread_affinity.is_empty() {
@@ -530,15 +660,20 @@ impl RuntimeBuilder {
         }
         let driver = proactor_builder.build()?;
         let executor = Executor::with_config(ExecutorConfig {
-            max_interval: *event_interval,
-            local_queue_size: *local_queue_size,
             waker: Some(driver.waker()),
+            timer: executor_config.timer.clone(),
+            ..*executor_config
         });
         Ok(Runtime {
-            executor: Rc::new(executor),
+            scheduler: Rc::new(Scheduler {
+                executor,
+                deferred: RefCell::default(),
+            }),
             driver: Rc::new(RefCell::new(driver)),
             #[cfg(feature = "time")]
-            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new())),
+            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(
+                executor_config.timer.clone(),
+            ))),
         })
     }
 }
@@ -589,9 +724,9 @@ pub fn spawn_at<F: Future + 'static>(future: F, meta: SpawnMeta) -> JoinHandle<F
     Runtime::with_current(|r| r.spawn_at(future, meta))
 }
 
-/// Spawns a blocking task in a new thread, and wait for it.
+/// Spawns a blocking task on the current runtime's thread pool.
 ///
-/// The task will not be cancelled even if the future is dropped.
+/// See [`Runtime::spawn_blocking`] for queueing and cancellation behavior.
 ///
 /// ## Panics
 ///
@@ -606,8 +741,8 @@ pub fn spawn_blocking<T: Send + 'static>(
     spawn_blocking_at(f, meta)
 }
 
-/// Spawns a blocking task in a new thread, attributing it to `meta` instead of
-/// to the caller.
+/// Spawns a blocking task on the current runtime's thread pool, attributing
+/// it to `meta` instead of to the caller.
 ///
 /// See [`Runtime::spawn_at`] for what `meta` is good for.
 ///
@@ -643,6 +778,59 @@ pub fn submit<T: OpCode + 'static>(op: T) -> Submit<T> {
 /// [`Runtime::with_current`].
 pub fn submit_multi<T: OpCode + 'static>(op: T) -> SubmitMulti<T> {
     Runtime::with_current(|r| r.submit_multi(op))
+}
+
+/// Register a fixed buffer pool with the current runtime.
+///
+/// See [`Runtime::register_pool`] for details.
+///
+/// # Panics
+///
+/// Panics if there is no current runtime.
+pub fn register_pool(pool: FixedPool) -> io::Result<()> {
+    Runtime::with_current(|r| r.register_pool(pool))
+}
+
+/// Check out a [`FixedRef`] from the current runtime.
+pub trait FixedRefExt: Sized {
+    /// Take an empty fixed buffer without waiting.
+    ///
+    /// Configure the pool with [`RuntimeBuilder::fixed_pool`] or
+    /// [`register_pool`]. Returns `Ok(None)` if all buffers are in use.
+    /// Use [`Self::get`] to wait for one instead.
+    ///
+    /// # Errors
+    ///
+    /// See [`Runtime::try_fixed_buf`] for initialization errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no current runtime.
+    fn try_get() -> io::Result<Option<Self>>;
+
+    /// Take an empty fixed buffer, waiting if all buffers are in use.
+    ///
+    /// Dropping the buffer or its last owned view returns the slot to the
+    /// pool. Dropping the pending future cancels the wait.
+    ///
+    /// # Errors
+    ///
+    /// See [`Runtime::fixed_buf`] for initialization and shutdown errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no current runtime.
+    fn get() -> FixedBufFuture;
+}
+
+impl FixedRefExt for FixedRef {
+    fn try_get() -> io::Result<Option<Self>> {
+        Runtime::with_current(Runtime::try_fixed_buf)
+    }
+
+    fn get() -> FixedBufFuture {
+        Runtime::with_current(Runtime::fixed_buf)
+    }
 }
 
 /// Register file descriptors for fixed-file operations with the current

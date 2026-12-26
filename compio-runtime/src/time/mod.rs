@@ -1,17 +1,22 @@
 //! Utilities for tracking time.
 
-use std::{
-    error::Error,
-    fmt::Display,
-    future::Future,
-    time::{Duration, Instant},
-};
+use std::{error::Error, fmt::Display, future::Future, time::Duration};
+
+pub use crate::{Clock, Timer};
+
+mod instant;
+pub use instant::Instant;
 
 mod runtime;
 pub(crate) use runtime::TimerRuntime;
 
 mod future;
 pub use future::{Interval, Sleep, Timeout};
+
+pub(crate) fn now() -> Instant {
+    crate::Runtime::try_with_current(|rt| rt.timer_runtime.borrow().now())
+        .unwrap_or_else(|_| Instant::from_std(Timer::System.now()))
+}
 
 /// Error returned by [`timeout`] or [`timeout_at`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +56,7 @@ impl Error for Elapsed {}
 ///
 /// Panic if not running under a `Runtime`.
 pub fn sleep(duration: Duration) -> Sleep {
-    Sleep::new(Instant::now() + duration)
+    Sleep::new(now() + duration)
 }
 
 /// Waits until `deadline` is reached.
@@ -76,8 +81,8 @@ pub fn sleep(duration: Duration) -> Sleep {
 /// # Panics
 ///
 /// Panic if not running under a `Runtime`.
-pub fn sleep_until(deadline: Instant) -> Sleep {
-    Sleep::new(deadline)
+pub fn sleep_until(deadline: impl Into<Instant>) -> Sleep {
+    Sleep::new(deadline.into())
 }
 
 /// Require a [`Future`] to complete before the specified duration has elapsed.
@@ -90,7 +95,7 @@ pub fn sleep_until(deadline: Instant) -> Sleep {
 ///
 /// Panic if not running under a `Runtime`.
 pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
-    Timeout::new(Instant::now() + duration, future)
+    Timeout::new(now() + duration, future)
 }
 
 /// Require a [`Future`] to complete before the specified instant in time.
@@ -101,8 +106,8 @@ pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
 /// # Panics
 ///
 /// Panic if not running under a `Runtime`.
-pub fn timeout_at<F: Future>(deadline: Instant, future: F) -> Timeout<F> {
-    Timeout::new(deadline, future)
+pub fn timeout_at<F: Future>(deadline: impl Into<Instant>, future: F) -> Timeout<F> {
+    Timeout::new(deadline.into(), future)
 }
 
 /// Creates new [`Interval`] that yields with interval of `period`. The first
@@ -169,7 +174,7 @@ pub fn timeout_at<F: Future>(deadline: Instant, future: F) -> Timeout<F> {
 /// [`sleep`]: crate::time::sleep()
 /// [`.tick().await`]: Interval::tick
 pub fn interval(period: Duration) -> Interval {
-    interval_at(Instant::now(), period)
+    interval_at(now(), period)
 }
 
 /// Creates new [`Interval`] that yields with interval of `period` with the
@@ -200,14 +205,14 @@ pub fn interval(period: Duration) -> Interval {
 /// // approximately 70ms have elapsed.
 /// # });
 /// ```
-pub fn interval_at(start: Instant, period: Duration) -> Interval {
+pub fn interval_at(start: impl Into<Instant>, period: Duration) -> Interval {
     assert!(period > Duration::ZERO, "`period` must be non-zero.");
-    Interval::new(start, period)
+    Interval::new(start.into(), period)
 }
 
 #[test]
 fn timer_min_timeout() {
-    let mut runtime = TimerRuntime::new();
+    let mut runtime = TimerRuntime::new(Timer::System);
     assert_eq!(runtime.min_timeout(), None);
 
     let now = Instant::now();

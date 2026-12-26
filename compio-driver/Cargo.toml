@@ -1,6 +1,6 @@
 [package]
 name = "compio-driver"
-version = "0.13.0-beta.1"
+version = "0.13.0-beta.2"
 description = "Low-level driver for compio"
 categories = ["asynchronous"]
 keywords = ["async", "iocp", "io-uring"]
@@ -22,10 +22,12 @@ targets = [
 # Workspace dependencies
 compio-buf = { workspace = true }
 compio-log = { workspace = true }
+compio-task = { workspace = true }
 
 compio-send-wrapper = { workspace = true }
 
 # Utils
+futures-channel = { workspace = true }
 futures-util = { workspace = true }
 socket2 = { workspace = true, features = ["all"] }
 thin-cell = { workspace = true, features = ["weak"] }
@@ -55,7 +57,7 @@ windows-sys = { workspace = true, features = [
 # Linux specific dependencies
 [target.'cfg(target_os = "linux")'.dependencies]
 compile_warning = { version = "0.1.0", optional = true }
-io-uring = { version = "0.7.15", optional = true }
+io-uring = { version = "0.7.17", optional = true }
 once_cell = { workspace = true, optional = true }
 polling = { version = "3.3.0", optional = true }
 rustix = { workspace = true }
@@ -73,6 +75,7 @@ rustix = { workspace = true, features = ["fs", "pipe"] }
 
 [dev-dependencies]
 nix = { workspace = true, features = ["mman"] }
+criterion = { workspace = true }
 
 [build-dependencies]
 cfg_aliases = { workspace = true }
@@ -105,3 +108,8 @@ nightly = ["once_cell_try", "proc_macro_diagnostic"]
 
 [[test]]
 name = "buffer_pool"
+
+[[bench]]
+name = "submit"
+required-features = ["io-uring"]
+harness = false

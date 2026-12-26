@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use compio_executor::{Executor, JoinError, JoinHandle};
+use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle, Timer};
 
 std::thread_local! {
     static EXE: Executor = Executor::new();
@@ -98,6 +98,75 @@ fn test_executor_runs_to_completion() {
 }
 
 #[test]
+fn test_final_self_wake_preserves_ready_order() {
+    let exe = std::rc::Rc::new(Executor::with_config(ExecutorConfig {
+        max_polls_per_tick: 1,
+        ..Default::default()
+    }));
+    let order = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let inner = exe.clone();
+    let first = order.clone();
+    exe.spawn(std::future::poll_fn(move |cx| {
+        first.borrow_mut().push(1);
+        cx.waker().wake_by_ref();
+        cx.waker().wake_by_ref();
+        let last = first.clone();
+        inner
+            .spawn(async move { last.borrow_mut().push(3) })
+            .detach();
+        Poll::Ready(())
+    }))
+    .detach();
+    let second = order.clone();
+    exe.spawn(async move { second.borrow_mut().push(2) })
+        .detach();
+
+    assert!(exe.tick());
+    assert!(exe.tick());
+    assert!(!exe.tick());
+    assert_eq!(*order.borrow(), [1, 2, 3]);
+    assert_eq!(exe.num_alive_tasks(), 0);
+}
+
+#[test]
+fn test_clock_is_only_used_for_adaptive_ticks() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    struct StepClock(Mutex<Instant>);
+
+    impl compio_executor::Clock for StepClock {
+        fn now(&self) -> Instant {
+            let mut now = self.0.lock().unwrap();
+            *now += Duration::from_secs(60);
+            *now
+        }
+    }
+
+    let start = Instant::now();
+    let clock = Arc::new(StepClock(Mutex::new(start)));
+    let mut exe = Executor::with_config(ExecutorConfig {
+        max_polls_per_tick: 3,
+        timer: Timer::Custom(clock.clone()),
+        ..Default::default()
+    });
+    for _ in 0..6 {
+        exe.spawn(async {}).detach();
+    }
+
+    assert!(exe.tick());
+    assert_eq!(exe.num_alive_tasks(), 3);
+    assert_eq!(*clock.0.lock().unwrap(), start);
+
+    exe.set_tick_interval(Some(Duration::from_secs(1)));
+    assert!(exe.tick());
+    assert!(exe.tick());
+    assert!(!exe.tick());
+}
+
+#[test]
 fn test_cancel_before_poll_returns_canceled() {
     setup_log();
 
@@ -159,6 +228,61 @@ fn test_join_handle_drop_cancels_task() {
             "dropping JoinHandle should cancel and prevent completion"
         );
     });
+}
+
+#[test]
+fn unclaimed_result_drops_on_executor_thread() {
+    use std::{marker::PhantomData, rc::Rc, sync::mpsc, thread};
+
+    struct Output(mpsc::Sender<thread::ThreadId>, PhantomData<Rc<()>>);
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            self.0.send(thread::current().id()).unwrap();
+        }
+    }
+
+    enum Release {
+        Before,
+        After,
+        DuringPoll,
+    }
+
+    for release in [Release::Before, Release::After, Release::DuringPoll] {
+        let exe = Executor::new();
+        let (tx, rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let slot = Rc::new(Cell::new(None));
+        let own_handle = slot.clone();
+        let handle = exe.spawn(async move {
+            std::future::poll_fn(|cx| {
+                wake_tx.send(cx.waker().clone()).unwrap();
+                Poll::Ready(())
+            })
+            .await;
+            drop(own_handle.take());
+            Output(tx, PhantomData)
+        });
+
+        match release {
+            Release::Before => {
+                handle.detach();
+                exe.tick();
+            }
+            Release::After => {
+                exe.tick();
+                handle.detach();
+            }
+            Release::DuringPoll => {
+                slot.set(Some(handle));
+                exe.tick();
+            }
+        }
+
+        let waker = wake_rx.try_recv().unwrap();
+        thread::spawn(move || drop(waker)).join().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), thread::current().id());
+    }
 }
 
 #[test]
@@ -269,6 +393,52 @@ fn test_num_alive_tasks() {
 
     exe.clear();
     assert_eq!(exe.num_alive_tasks(), 0);
+}
+
+#[test]
+fn test_replaced_waker_can_reenter_executor() {
+    use std::{sync::Arc, task::Wake};
+
+    struct OnDrop(fn(&Executor));
+
+    impl Wake for OnDrop {
+        fn wake(self: Arc<Self>) {
+            unreachable!("the old waker was replaced");
+        }
+    }
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            EXE.with(self.0);
+        }
+    }
+
+    let replace = |on_drop| {
+        let mut handle = pin!(spawn(std::future::ready(114514)));
+        let old = Waker::from(Arc::new(OnDrop(on_drop)));
+        assert!(
+            handle
+                .as_mut()
+                .poll(&mut Context::from_waker(&old))
+                .is_pending()
+        );
+        drop(old);
+
+        handle
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    };
+
+    assert!(matches!(
+        replace(Executor::clear),
+        Poll::Ready(Err(JoinError::Cancelled))
+    ));
+    assert!(matches!(
+        replace(|exe| {
+            exe.tick();
+        }),
+        Poll::Ready(Ok(114514))
+    ));
 }
 
 #[test]

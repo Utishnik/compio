@@ -68,6 +68,8 @@ async fn main() {
             .unwrap();
         handles.push(handle);
     }
-    while handles.next().await.is_some() {}
+    while let Some(result) = handles.next().await {
+        result.expect("dispatched task cancelled");
+    }
     dispatcher.join().await.unwrap();
 }

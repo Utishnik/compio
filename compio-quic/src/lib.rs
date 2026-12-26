@@ -17,13 +17,14 @@ pub use quinn_proto::{
     AckFrequencyConfig, ApplicationClose, Chunk, ClientConfig, ClosedStream, ConfigError,
     ConnectError, ConnectionClose, ConnectionId, ConnectionIdGenerator, ConnectionStats, Dir,
     EcnCodepoint, EndpointConfig, FrameStats, FrameType, IdleTimeout, MtuDiscoveryConfig,
-    NoneTokenLog, NoneTokenStore, PathStats, ServerConfig, Side, StdSystemTime, StreamId,
-    TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig,
-    TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, Written,
-    congestion, crypto,
+    NoneTokenLog, NoneTokenStore, PathStats, RttEstimator, ServerConfig, Side, StdSystemTime,
+    StreamId, TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit,
+    TransportConfig, TransportError, TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt,
+    VarIntBoundsExceeded, Written, congestion, crypto,
 };
 #[cfg(feature = "qlog")]
 pub use quinn_proto::{QlogConfig, QlogStream};
+pub use rustls;
 
 #[cfg(rustls)]
 mod builder;
@@ -47,10 +48,20 @@ pub(crate) use synchrony::sync;
 pub(crate) use synchrony::unsync as sync;
 
 pub(crate) use crate::{
-    connection::{ConnectionEvent, ConnectionInner},
+    connection::{ConnectionEvent, ConnectionRef},
     endpoint::EndpointRef,
     socket::*,
 };
+
+/// Returns the current time on the runtime's clock.
+///
+/// Every `now` handed to [`quinn_proto`] must come from here, so that it reads
+/// the same clock as the timers that drive the connections; see
+/// `compio_runtime::RuntimeBuilder::clock`.
+#[inline]
+pub(crate) fn now() -> std::time::Instant {
+    compio_runtime::time::Instant::now().into_std()
+}
 
 /// HTTP/3 support via [`h3`].
 #[cfg(feature = "h3")]

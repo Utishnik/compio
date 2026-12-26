@@ -52,6 +52,23 @@ impl Extra {
         driver.default_extra().into()
     }
 
+    /// The type of the driver this was created for.
+    pub(crate) fn driver_type(&self) -> DriverType {
+        cfg_select! {
+            windows => DriverType::IOCP,
+            fusion => {
+                if self.is_iour() {
+                    DriverType::IoUring
+                } else {
+                    DriverType::Poll
+                }
+            }
+            io_uring => DriverType::IoUring,
+            polling => DriverType::Poll,
+            stub => crate::sys::pal::stub_unimpl(),
+        }
+    }
+
     /// Update the state of `socket` from this completion.
     #[allow(unused_variables)]
     pub fn update_socket_state(&self, socket: &impl crate::AsSocketState) {
@@ -136,6 +153,24 @@ impl Extra {
         ///
         /// [`Unsupported`]: io::ErrorKind::Unsupported
         get fn sock_nonempty(&self) -> io::Result<bool> = |extra| Ok(extra.sock_nonempty());
+
+        /// Checks whether the kernel keeps the buffer of this completion for
+        /// more completions.
+        ///
+        /// # Behaviour
+        ///
+        /// This is only supported on `io_uring` drivers, in which the driver will
+        /// check whether the `IORING_CQE_F_BUF_MORE` flag was set by the kernel
+        /// for the CQE. It is only set for a buffer ring registered with
+        /// `IOU_PBUF_RING_INC`, whose buffers are consumed incrementally: the
+        /// buffer identified by [`buffer_id`] is then only partially used, the
+        /// next completion with that id continues where this one ended, and the
+        /// buffer must not be given back to the ring yet. On other platforms,
+        /// this will always return the [`Unsupported`] error.
+        ///
+        /// [`buffer_id`]: Extra::buffer_id
+        /// [`Unsupported`]: io::ErrorKind::Unsupported
+        get fn buffer_more(&self) -> io::Result<bool> = |extra| Ok(extra.buffer_more());
 
         /// Set the `IOSQE_IO_DRAIN` flag for this operation.
         ///
@@ -229,4 +264,4 @@ macro_rules! iour_only {
 
 use iour_only;
 
-use crate::Driver;
+use crate::{Driver, DriverType};

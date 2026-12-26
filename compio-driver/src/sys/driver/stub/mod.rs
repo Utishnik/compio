@@ -10,11 +10,18 @@ use compile_warning::compile_warning;
 
 compile_warning!("You have to choose at least one of these features: [\"io-uring\", \"polling\"]");
 
-use crate::sys::{extra::StubExtra, prelude::*};
+use crate::{
+    AsyncifyPool, CompletionQueue,
+    sys::{extra::StubExtra, prelude::*},
+};
 
 /// Operations.
 pub trait OpCode {
     type Control: Default;
+
+    fn fixed_buffer(&self) -> Option<&crate::FixedRef> {
+        None
+    }
 
     unsafe fn init(&mut self, _: &mut Self::Control) {}
 
@@ -44,6 +51,10 @@ impl Driver {
     }
 
     pub fn driver_type(&self) -> DriverType {
+        stub_unimpl()
+    }
+
+    pub fn blocking_pool(&self) -> &AsyncifyPool<CompletionQueue> {
         stub_unimpl()
     }
 
